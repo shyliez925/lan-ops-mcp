@@ -1,0 +1,34 @@
+{
+  "hub_url": "wss://ops-hub.internal.lan:8443/ws/agent",
+  "tls": {
+    "ca_cert": "certs/ca.crt",
+    "client_cert": "certs/agent.crt",
+    "client_key": "certs/agent.key",
+    "insecure_skip_verify": false
+  },
+  "host_id": "win-wks-001",
+  "dept": "finance",
+  "local_control_addr": "127.0.0.1:19876",
+  "heartbeat_interval_sec": 30,
+  "session_ttl_minutes": 15,
+  "log_paths": {
+    "erp_client": "C:\\ProgramData\\CorpERP\\logs",
+    "oa_helper": "C:\\ProgramData\\CorpOA\\logs\\app.log"
+  },
+  "config_paths": {
+    "erp_ini": "C:\\ProgramData\\CorpERP\\config\\client.ini",
+    "oa_json": "C:\\ProgramData\\CorpOA\\config\\settings.json"
+  },
+  "allowed_services": [
+    "Spooler",
+    "CorpERPAgent",
+    "CorpOASync"
+  ],
+  "allowed_cache_dirs": {
+    "erp_cache": "C:\\ProgramData\\CorpERP\\cache",
+    "oa_cache": "C:\\ProgramData\\CorpOA\\cache"
+  },
+  "allowed_share_mappings": {
+    "Z:": "\\\\fileserver.internal.lan\\dept-share"
+  }
+}

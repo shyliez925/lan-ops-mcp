@@ -1,0 +1,51 @@
+# ==============================================================================
+# Ops-MCP Hub 生产镜像构建文件
+# 构建上下文应为项目根目录 (lan-ops-mcp/)：
+#   docker build -f deploy/docker/Dockerfile.hub -t lan-ops-mcp-hub:latest .
+# ==============================================================================
+
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    OPS_HUB_CONFIG=/etc/lan-ops-mcp/hub.yaml \
+    OPS_HUB_DB_PATH=/var/lib/lan-ops-mcp/ops_hub.db
+
+WORKDIR /app
+
+# 内网离线构建时，可通过 --build-arg PIP_INDEX_URL=http://nexus.corp.local/repository/pypi-simple/ 切换私有源
+ARG PIP_INDEX_URL=""
+ARG PIP_TRUSTED_HOST=""
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates curl && \
+    rm -rf /var/lib/apt/lists/*
+
+# 复制核心代码与静态管理控制台
+COPY hub/ /app/hub/
+COPY console/ /app/console/
+
+RUN set -eux; \
+    PIP_OPTS=""; \
+    if [ -n "${PIP_INDEX_URL}" ]; then PIP_OPTS="${PIP_OPTS} -i ${PIP_INDEX_URL}"; fi; \
+    if [ -n "${PIP_TRUSTED_HOST}" ]; then PIP_OPTS="${PIP_OPTS} --trusted-host ${PIP_TRUSTED_HOST}"; fi; \
+    if [ -f /app/hub/requirements.txt ]; then \
+        pip install ${PIP_OPTS} -r /app/hub/requirements.txt; \
+    else \
+        pip install ${PIP_OPTS} "fastapi>=0.115,<1.0" "uvicorn[standard]>=0.30,<1.0" "pydantic>=2.7,<3.0" "pyyaml>=6.0,<7.0" "websockets>=12.0" "httpx>=0.27"; \
+    fi
+
+# 创建非 root 运行用户与持久化目录
+RUN useradd -r -u 10001 -s /usr/sbin/nologin opshub && \
+    mkdir -p /etc/lan-ops-mcp/certs /var/lib/lan-ops-mcp && \
+    chown -R opshub:opshub /app /var/lib/lan-ops-mcp
+
+USER opshub
+
+EXPOSE 8443
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsSk https://127.0.0.1:8443/api/health || curl -fsS http://127.0.0.1:8443/api/health || exit 1
+
+CMD ["python3", "-m", "hub.main"]

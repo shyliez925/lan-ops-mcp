@@ -1,0 +1,48 @@
+# 编译产物
+agent/build/
+dist/
+*.exe
+!agent/build/.gitkeep
+
+# Go
+*.test
+*.out
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+
+# 本地配置(仅 example 文件入库)
+agent/agent.local.yaml
+deploy/config/hub.yaml
+console/config.local.js
+
+# 证书与私钥(绝不入库)
+deploy/certs/
+*.crt
+*.key
+*.pem
+*.pfx
+!deploy/certs/.gitkeep
+
+# 环境变量与密钥
+.env
+.env.*
+*.local.json
+
+# 运行时数据
+*.db
+*.sqlite3
+hub/data/
+logs/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

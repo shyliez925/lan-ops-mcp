@@ -1,0 +1,88 @@
+# ==============================================================================
+# Lan-Ops-MCP 内网 Docker Compose 一键编排
+#
+# 启动前准备：
+#   1. 生成 mTLS 证书：
+#      ./deploy/scripts/gen_mtls_certs.sh --out-dir ./deploy/certs --hub-ip 10.10.20.100 --host-id pc-erp-001
+#   2. 复制并修改生产配置（替换 API Key 与内网参数）：
+#      cp deploy/config/hub.example.yaml deploy/config/hub.yaml
+#   3. 启动服务：
+#      docker compose -f deploy/docker/docker-compose.yml up -d --build
+# ==============================================================================
+
+services:
+  ops-mcp-hub:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.hub
+      # 内网离线环境可取消注释并指定企业私有 PyPI 源
+      # args:
+      #   PIP_INDEX_URL: "http://pypi.corp.local/simple"
+      #   PIP_TRUSTED_HOST: "pypi.corp.local"
+    image: lan-ops-mcp-hub:latest
+    container_name: lan-ops-mcp-hub
+    restart: unless-stopped
+    ports:
+      # 建议在生产宿主机上绑定至具体内网管理 IP，如 "10.10.20.100:8443:8443"
+      - "${OPS_HUB_BIND_IP:-0.0.0.0}:8443:8443"
+    environment:
+      # Hub 运行参数（优先级高于 hub.yaml 中的同名字段）
+      OPS_HUB_CONFIG: "/etc/lan-ops-mcp/hub.yaml"
+      OPS_HUB_HOST: "0.0.0.0"
+      OPS_HUB_PORT: "8443"
+      OPS_HUB_DEV_MODE: "${OPS_HUB_DEV_MODE:-false}"
+      OPS_HUB_MTLS_ENABLED: "${OPS_HUB_MTLS_ENABLED:-true}"
+      OPS_HUB_SSL_CERTFILE: "/etc/lan-ops-mcp/certs/hub.crt"
+      OPS_HUB_SSL_KEYFILE: "/etc/lan-ops-mcp/certs/hub.key"
+      OPS_HUB_SSL_CA_CERTS: "/etc/lan-ops-mcp/certs/ca.crt"
+      OPS_HUB_DB_PATH: "/var/lib/lan-ops-mcp/ops_hub.db"
+      OPS_HUB_RPC_TIMEOUT: "30"
+      TZ: "Asia/Shanghai"
+
+      # ------------------------------------------------------------------------
+      # 私有大模型（vLLM / SGLang / Ollama）对接环境变量示例
+      # 说明：Hub 本身不主动访问公网，以下变量供内网 Copilot 或模型网关复用
+      # ------------------------------------------------------------------------
+      # 方案 A：对接内网 vLLM / SGLang (OpenAI 兼容接口)
+      LLM_PROVIDER: "${LLM_PROVIDER:-vllm}"
+      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-http://10.10.20.200:8000/v1}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-EMPTY}"
+      LLM_MODEL: "${LLM_MODEL:-Qwen2.5-32B-Instruct}"
+
+      # 方案 B：对接内网 Ollama（取消注释并覆盖上方变量）
+      # LLM_PROVIDER: "ollama"
+      # OPENAI_BASE_URL: "http://10.10.20.201:11434/v1"
+      # OPENAI_API_KEY: "ollama"
+      # LLM_MODEL: "qwen2.5:14b"
+    volumes:
+      # 持久化 SQLite 审计日志与主机注册元数据
+      - ops_hub_data:/var/lib/lan-ops-mcp
+      # 只读挂载生产配置文件与 mTLS 证书目录
+      - ../config/hub.yaml:/etc/lan-ops-mcp/hub.yaml:ro
+      - ../certs:/etc/lan-ops-mcp/certs:ro
+    networks:
+      - lan-ops-net
+
+  # ----------------------------------------------------------------------------
+  # 可选：若内网尚无独立 GPU 推理集群，可取消下方注释在同机拉起 Ollama 测试
+  # ----------------------------------------------------------------------------
+  # ollama:
+  #   image: ollama/ollama:latest
+  #   container_name: lan-ops-ollama
+  #   restart: unless-stopped
+  #   ports:
+  #     - "127.0.0.1:11434:11434"
+  #   volumes:
+  #     - ollama_models:/root/.ollama
+  #   networks:
+  #     - lan-ops-net
+
+volumes:
+  ops_hub_data:
+    driver: local
+  # ollama_models:
+  #   driver: local
+
+networks:
+  lan-ops-net:
+    driver: bridge

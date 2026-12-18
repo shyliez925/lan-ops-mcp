@@ -1,0 +1,180 @@
+# ==============================================================================
+# Ops-MCP Hub 生产环境配置模板 (hub.example.yaml)
+# 对应加载模块: hub/config.py (可通过环境变量 OPS_HUB_CONFIG 指定路径)
+# ==============================================================================
+
+# 监听地址与端口（生产环境建议仅绑定内网管理网卡 IP，例如 10.10.20.100）
+host: "0.0.0.0"
+port: 8443
+
+# 生产环境必须关闭 dev_mode，强制校验 API Key 与 mTLS 客户端证书
+dev_mode: false
+
+# ------------------------------------------------------------------------------
+# mTLS 双向认证配置（由 deploy/scripts/gen_mtls_certs.sh 生成）
+# ------------------------------------------------------------------------------
+mtls_enabled: true
+ssl_certfile: "/etc/lan-ops-mcp/certs/hub.crt"
+ssl_keyfile: "/etc/lan-ops-mcp/certs/hub.key"
+ssl_ca_certs: "/etc/lan-ops-mcp/certs/ca.crt"
+
+# ------------------------------------------------------------------------------
+# RBAC API Key 权限矩阵
+# 支持角色:
+#   - mcp_client : 私有模型 / Copilot 网关调用 MCP 工具（受四道安全红线约束）
+#   - it_admin   : 运维管理员，可在 Web 控制台查看主机、审批变更提案、查看审计链
+#   - auditor    : 安全审计员，仅允许只读查询审计日志与哈希链完整性校验
+# 上线前请务必使用 `openssl rand -hex 24` 替换下方示例密钥
+# ------------------------------------------------------------------------------
+api_keys:
+  "replace-with-strong-mcp-client-key-01":
+    name: "lan-vllm-copilot"
+    role: "mcp_client"
+  "replace-with-strong-it-admin-key-01":
+    name: "it-ops-admin"
+    role: "it_admin"
+  "replace-with-strong-auditor-key-01":
+    name: "security-auditor"
+    role: "auditor"
+
+# ------------------------------------------------------------------------------
+# SQLite 审计与元数据持久化（支持防篡改哈希链校验 /api/audit/verify）
+# ------------------------------------------------------------------------------
+db_path: "/var/lib/lan-ops-mcp/ops_hub.db"
+
+# ------------------------------------------------------------------------------
+# 运行时与会话超时参数
+# ------------------------------------------------------------------------------
+rpc_timeout_seconds: 30.0
+demo_authorize_minutes: 15
+heartbeat_timeout_seconds: 120
+
+# ------------------------------------------------------------------------------
+# 脱敏开关（Hub 侧强制在返回给私有模型和写入审计库之前剥离敏感凭据）
+# 覆盖范围: 密码字段、Bearer/API Token、身份证号、手机号、内网数据库连接串等
+# ------------------------------------------------------------------------------
+redaction:
+  enabled: true
+  mask_token: "***REDACTED***"
+  redact_audit_payload: true
+
+# ------------------------------------------------------------------------------
+# 12 个 MCP 工具访问策略（8 只读诊断工具 + 4 白名单变更提案工具）
+# 工具名与 hub/mcp_server.py 严格一致
+# ------------------------------------------------------------------------------
+tool_policies:
+  # 一、只读诊断与取证（8 个）
+  list_authorized_hosts:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  get_host_health:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  check_network_reachability:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  inspect_processes_services:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  tail_app_logs:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  query_windows_events:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  read_app_config:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  capture_error_window_ocr:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  # 二、受控自愈提案（4 个：模型仅提交提案，必须经管理员审批后下发）
+  propose_restart_service:
+    enabled: true
+    risk_level: "high_risk"
+    requires_approval: true
+  propose_network_repair:
+    enabled: true
+    risk_level: "medium_risk"
+    requires_approval: true
+  propose_clear_client_cache:
+    enabled: true
+    risk_level: "medium_risk"
+    requires_approval: true
+  propose_collect_diag_bundle:
+    enabled: true
+    risk_level: "low_risk"
+    requires_approval: true
+
+# ------------------------------------------------------------------------------
+# 4 个受控自愈 Runbook 强白名单策略（与 hub/config.py RunbookPolicy 字段完全对齐）
+# ------------------------------------------------------------------------------
+runbooks:
+  restart_service:
+    runbook_id: "restart_service"
+    description: "重启端侧白名单内的企业信息化客户端或外设服务"
+    high_risk: true
+    requires_user_approval: true
+    allowed_params:
+      service_id:
+        - "Spooler"
+        - "erp-client-svc"
+        - "mes-agent"
+        - "oa-sync"
+        - "print-spooler"
+        - "kingdee-client"
+        - "sap-gui-svc"
+        - "lan-print-svc"
+        - "MESSerialCollector"
+      graceful:
+        - true
+        - false
+
+  network_repair:
+    runbook_id: "network_repair"
+    description: "执行预定义的内网网络自愈动作（刷新 DNS、重置代理、重挂共享盘）"
+    high_risk: false
+    requires_user_approval: false
+    allowed_params:
+      action:
+        - "flush_dns"
+        - "reset_proxy"
+        - "remap_share"
+
+  clear_client_cache:
+    runbook_id: "clear_client_cache"
+    description: "清理白名单企业桌面客户端本地缓存（默认保留登录态）"
+    high_risk: false
+    requires_user_approval: false
+    allowed_params:
+      app_id:
+        - "erp"
+        - "mes"
+        - "oa"
+        - "chrome_webview"
+      preserve_login:
+        - true
+        - false
+
+  collect_diag_bundle:
+    runbook_id: "collect_diag_bundle"
+    description: "采集只读脱敏诊断包用于离线排查"
+    high_risk: false
+    requires_user_approval: false
+    allowed_params:
+      scope:
+        - "basic"
+        - "network"
+        - "logs"
+        - "full"
+      max_age_hours:
+        min: 1
+        max: 168

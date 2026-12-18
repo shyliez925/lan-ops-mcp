@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>局域网私有模型 AI 运维平台 · IT 审批运维控制台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部导航栏 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <rect x="2" y="2" width="20" height="20" rx="5" stroke="currentColor" stroke-width="2" />
+            <path d="M7 12h3l2-5 2 10 2-5h1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">LAN-Ops MCP 控制台</h1>
+          <p class="brand-subtitle">局域网私有大模型 AI 运维 · 最小权限审批与审计中心</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="status-pill" id="hubStatusPill" title="Hub 后端连接状态">
+          <span class="status-dot" id="hubStatusDot"></span>
+          <span id="hubStatusText">正在连接 Hub...</span>
+        </div>
+
+        <label class="toggle-control" title="每 5 秒自动刷新终端、提案与审计状态">
+          <input type="checkbox" id="autoRefreshToggle" checked />
+          <span>自动刷新 (5s)</span>
+        </label>
+
+        <button class="btn btn-secondary btn-sm" id="manualRefreshBtn" type="button">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+            <path d="M21 3v6h-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          立即刷新
+        </button>
+      </div>
+    </header>
+
+    <!-- 核心指标概览 -->
+    <section class="kpi-grid" aria-label="运维总览指标">
+      <article class="kpi-card">
+        <div class="kpi-label">在线终端</div>
+        <div class="kpi-value" id="kpiHostsOnline">--</div>
+        <div class="kpi-meta" id="kpiHostsAuth">已授权: -- 台</div>
+      </article>
+      <article class="kpi-card kpi-accent">
+        <div class="kpi-label">待审批剧本提案</div>
+        <div class="kpi-value" id="kpiPendingProposals">--</div>
+        <div class="kpi-meta" id="kpiTotalProposals">累计提案: -- 条</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">审计日志总数</div>
+        <div class="kpi-value" id="kpiAuditTotal">--</div>
+        <div class="kpi-meta" id="kpiRedactionsTotal">累计脱敏字段: -- 次</div>
+      </article>
+      <article class="kpi-card">
+        <div class="kpi-label">SHA-256 哈希链状态</div>
+        <div class="kpi-value kpi-value-sm" id="kpiChainStatus">待校验</div>
+        <div class="kpi-meta" id="kpiChainMeta">点击审计面板一键校验</div>
+      </article>
+    </section>
+
+    <!-- 主功能标签栏 -->
+    <nav class="tab-nav" role="tablist" aria-label="控制台功能模块">
+      <button class="tab-btn active" role="tab" aria-selected="true" data-tab="proposals" id="tabBtnProposals" type="button">
+        <span>待审批提案队列</span>
+        <span class="tab-badge" id="badgePendingCount">0</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="hosts" id="tabBtnHosts" type="button">
+        <span>在线终端与授权</span>
+        <span class="tab-badge tab-badge-neutral" id="badgeHostsCount">0</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="workbench" id="tabBtnWorkbench" type="button">
+        <span>AI 排障工作台 (MCP)</span>
+      </button>
+      <button class="tab-btn" role="tab" aria-selected="false" data-tab="audit" id="tabBtnAudit" type="button">
+        <span>全量审计与哈希链</span>
+      </button>
+    </nav>
+
+    <!-- 主内容区 -->
+    <main class="main-content">
+      <!-- 1. AI 剧本审批提案队列 -->
+      <section class="panel active" id="panel-proposals" role="tabpanel">
+        <div class="panel-header">
+          <div>
+            <h2>AI 白名单剧本审批队列</h2>
+            <p class="panel-desc">所有变更操作均须由 AI 提交白名单提案并经 IT 管理员人工复核后方可执行。</p>
+          </div>
+          <div class="panel-actions">
+            <div class="segmented" id="proposalFilterGroup" role="group" aria-label="提案状态筛选">
+              <button class="seg-btn active" data-filter="pending" type="button">待审批</button>
+              <button class="seg-btn" data-filter="all" type="button">全部</button>
+              <button class="seg-btn" data-filter="approved" type="button">已批准</button>
+              <button class="seg-btn" data-filter="rejected" type="button">已驳回</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="proposalsList" class="proposal-list">
+          <div class="empty-state">正在加载提案队列...</div>
+        </div>
+      </section>
+
+      <!-- 2. 在线终端与授权管理 -->
+      <section class="panel" id="panel-hosts" role="tabpanel">
+        <div class="panel-header">
+          <div>
+            <h2>在线终端与 15 分钟员工授权</h2>
+            <p class="panel-desc">终端需在员工临时授权窗口（15 分钟）内方可被 AI 诊断或执行已批准剧本。</p>
+          </div>
+          <div class="panel-actions">
+            <input type="search" id="hostSearchInput" class="input-field" placeholder="按主机名、部门或 OS 搜索..." />
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>主机标识</th>
+                <th>部门</th>
+                <th>操作系统</th>
+                <th>在线状态</th>
+                <th>授权状态与倒计时</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="hostsTableBody">
+              <tr><td colspan="6" class="empty-cell">正在加载在线终端...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 3. AI 排障工作台 -->
+      <section class="panel" id="panel-workbench" role="tabpanel">
+        <div class="panel-header">
+          <div>
+            <h2>AI 排障工作台（MCP 直连调试）</h2>
+            <p class="panel-desc">直接调用 Hub 的 <code>POST /mcp</code> 接口（<code>tools/list</code> / <code>tools/call</code>），支持自然语言快捷路由与脱敏结果可视化。</p>
+          </div>
+          <div class="panel-actions">
+            <button class="btn btn-secondary btn-sm" id="btnLoadMcpTools" type="button">刷新 MCP 工具列表</button>
+          </div>
+        </div>
+
+        <div class="workbench-grid">
+          <!-- 左侧输入与控制 -->
+          <div class="wb-left">
+            <div class="card">
+              <h3 class="card-title">自然语言排障指令 / 快捷诊断</h3>
+              <div class="form-row">
+                <label class="form-label" for="wbTargetHost">目标主机</label>
+                <select id="wbTargetHost" class="input-field">
+                  <option value="">-- 自动从在线主机加载 --</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label class="form-label" for="wbPromptInput">排障指令</label>
+                <textarea id="wbPromptInput" class="input-field textarea-field" rows="3" placeholder="例如：排查 host-fin-01 的 CPU 占用、检查磁盘空间，或清理临时目录提案..."></textarea>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-primary" id="btnRunNlDiag" type="button">执行智能诊断</button>
+                <button class="btn btn-ghost btn-sm" id="btnClearWb" type="button">清空输出</button>
+              </div>
+
+              <div class="quick-actions">
+                <div class="quick-label">快捷诊断模板：</div>
+                <div class="chip-group">
+                  <button class="chip-btn" data-quick="sysinfo" type="button">主机系统概览</button>
+                  <button class="chip-btn" data-quick="processes" type="button">Top CPU/内存进程</button>
+                  <button class="chip-btn" data-quick="disk" type="button">磁盘空间检查</button>
+                  <button class="chip-btn" data-quick="network" type="button">网络与端口连通</button>
+                  <button class="chip-btn" data-quick="logs" type="button">最近错误日志</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-header-inline">
+                <h3 class="card-title">MCP 工具直调（tools/call）</h3>
+                <span class="badge badge-info" id="mcpToolCountBadge">0 个工具</span>
+              </div>
+              <div class="form-row">
+                <label class="form-label" for="wbToolSelect">选择 MCP 工具</label>
+                <select id="wbToolSelect" class="input-field">
+                  <option value="">请先点击“刷新 MCP 工具列表”</option>
+                </select>
+                <p class="field-hint" id="wbToolDesc">选择工具后将自动填充参数模板。</p>
+              </div>
+              <div class="form-row">
+                <label class="form-label" for="wbToolArgs">参数 JSON (arguments)</label>
+                <textarea id="wbToolArgs" class="input-field code-textarea" rows="5">{}</textarea>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-accent" id="btnInvokeMcpTool" type="button">调用 POST /mcp (tools/call)</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 右侧脱敏结果展示 -->
+          <div class="wb-right">
+            <div class="card wb-output-card">
+              <div class="card-header-inline">
+                <h3 class="card-title">脱敏返回结果与调用轨迹</h3>
+                <div class="wb-output-meta">
+                  <span class="badge badge-neutral" id="wbLastToolTag">等待执行</span>
+                  <label class="toggle-control toggle-sm">
+                    <input type="checkbox" id="wbShowRawToggle" />
+                    <span>显示原始 JSON-RPC</span>
+                  </label>
+                </div>
+              </div>
+
+              <div id="wbProposalBanner" class="banner banner-info hidden">
+                <div>
+                  <strong>已生成修复提案：</strong><span id="wbProposalBannerText"></span>
+                </div>
+                <button class="btn btn-accent btn-sm" id="btnJumpToProposals" type="button">前往审批队列</button>
+              </div>
+
+              <div id="wbRedactionNotice" class="banner banner-teal hidden">
+                <span>🔒 返回数据已通过脱敏网关处理，并包裹在 <code>&lt;UNTRUSTED_ENDPOINT_DATA&gt;</code> 安全边界中。</span>
+              </div>
+
+              <div id="wbResultContainer" class="wb-result-body">
+                <div class="empty-state">在左侧输入自然语言指令或选择 MCP 工具，点击执行以查看脱敏诊断输出。</div>
+              </div>
+
+              <pre id="wbRawJson" class="code-block hidden"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 4. 全量审计日志与哈希链校验 -->
+      <section class="panel" id="panel-audit" role="tabpanel">
+        <div class="panel-header">
+          <div>
+            <h2>全量审计日志与防篡改哈希链</h2>
+            <p class="panel-desc">记录每一次 MCP 工具调用、脱敏统计与审批流转，采用 SHA-256 链式哈希保障日志不可抵赖。</p>
+          </div>
+          <div class="panel-actions">
+            <div class="chain-verify-box">
+              <span class="badge badge-neutral" id="auditVerifyBadge">未校验</span>
+              <button class="btn btn-primary btn-sm" id="btnVerifyChain" type="button">一键校验 SHA-256 哈希链</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="auditVerifyDetail" class="banner hidden"></div>
+
+        <div class="filter-bar">
+          <input type="search" id="auditSearchInput" class="input-field" placeholder="按操作人/模型、主机、工具名或哈希筛选..." />
+          <select id="auditStatusFilter" class="input-field input-sm">
+            <option value="all">全部结果状态</option>
+            <option value="success">成功 / OK</option>
+            <option value="error">失败 / 拒绝</option>
+          </select>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>操作人 / 模型</th>
+                <th>目标主机</th>
+                <th>工具名</th>
+                <th>脱敏次数</th>
+                <th>结果状态</th>
+                <th>SHA-256 哈希摘要</th>
+              </tr>
+            </thead>
+            <tbody id="auditTableBody">
+              <tr><td colspan="7" class="empty-cell">正在加载审计日志...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast 通知容器 -->
+  <div id="toastContainer" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

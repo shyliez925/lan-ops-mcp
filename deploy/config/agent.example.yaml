@@ -1,0 +1,85 @@
+# ==============================================================================
+# Ops-Agent 端侧生产配置模板 (agent.example.yaml)
+# 对应加载模块: agent/internal/config/config.go (零依赖 YAML/JSON 解析器)
+#
+# 安全说明：
+#   端侧 Agent 严格遵循“默认拒绝、显式白名单”原则。
+#   未登记在 log_paths / config_paths / allowed_services / allowed_cache_dirs 中的
+#   任何路径或系统服务均会被端侧直接拒绝，不提供任意 Shell 执行能力。
+# ==============================================================================
+
+# 中心网关 WebSocket 接入地址（生产环境必须使用 wss://）
+hub_url: "wss://ops-hub.corp.local:8443/ws/agent"
+
+# mTLS 客户端证书配置（CN 必须与 host_id 一致）
+tls:
+  ca_cert: "C:/ProgramData/LanOpsAgent/certs/ca.crt"
+  client_cert: "C:/ProgramData/LanOpsAgent/certs/agent.crt"
+  client_key: "C:/ProgramData/LanOpsAgent/certs/agent.key"
+  insecure_skip_verify: false
+
+# 终端身份标识与所属部门（建议由 GPO 脚本自动写入计算机名）
+host_id: "pc-mes-001"
+dept: "steel-informatization"
+
+# 本机临时授权控制端监听地址（仅限 127.0.0.1 回环，供终端用户一键授权/吊销）
+local_control_addr: "127.0.0.1:19876"
+
+# 心跳上报周期（秒）与用户单次授权默认有效期（分钟）
+heartbeat_interval_sec: 30
+session_ttl_minutes: 15
+
+# ------------------------------------------------------------------------------
+# 白名单日志路径（key 为逻辑名，value 为只读日志目录或文件，防目录穿越）
+# 覆盖：ERP 客户端、MES 产线终端、OA 协同助手、Oracle 客户端、打印与串口采集服务
+# ------------------------------------------------------------------------------
+log_paths:
+  erp_client: "C:/ProgramData/CorpERP/logs"
+  erp_kingdee: "C:/Kingdee/K3Cloud/Client/logs"
+  mes_terminal: "C:/MES/Client/logs"
+  mes_serial: "C:/ProgramData/MESSerialCollector/logs/serial.log"
+  oa_helper: "C:/ProgramData/CorpOA/logs/app.log"
+  oracle_net: "C:/app/oracle/product/19.0.0/client_1/network/log/sqlnet.log"
+  print_agent: "C:/ProgramData/LanPrintAgent/logs/print.log"
+  ops_agent: "C:/ProgramData/LanOpsAgent/logs/ops-agent.log"
+
+# ------------------------------------------------------------------------------
+# 白名单只读配置文件（key 为配置逻辑键，读取时自动触发密码/连接串脱敏）
+# 禁止将 SAM、LSASS、SSH 私钥、浏览器 Cookie 或凭据库加入此列表
+# ------------------------------------------------------------------------------
+config_paths:
+  erp_ini: "C:/ProgramData/CorpERP/config/client.ini"
+  mes_terminal_json: "C:/MES/Client/config/terminal.json"
+  mes_serial_ini: "C:/ProgramData/MESSerialCollector/config/com_port.ini"
+  oa_settings_json: "C:/ProgramData/CorpOA/config/settings.json"
+  oracle_tnsnames: "C:/app/oracle/product/19.0.0/client_1/network/admin/tnsnames.ora"
+  oracle_sqlnet: "C:/app/oracle/product/19.0.0/client_1/network/admin/sqlnet.ora"
+  print_agent_ini: "C:/ProgramData/LanPrintAgent/config/printer.ini"
+
+# ------------------------------------------------------------------------------
+# 允许受控重启的 Windows 服务白名单（区分业务外设服务，严禁加入系统核心服务）
+# ------------------------------------------------------------------------------
+allowed_services:
+  - "Spooler"
+  - "erp-client-svc"
+  - "kingdee-client"
+  - "mes-agent"
+  - "MESSerialCollector"
+  - "oa-sync"
+  - "lan-print-svc"
+
+# ------------------------------------------------------------------------------
+# 允许清理的客户端本地缓存目录（仅清理缓存，保留用户业务文档）
+# ------------------------------------------------------------------------------
+allowed_cache_dirs:
+  erp: "C:/ProgramData/CorpERP/cache"
+  mes: "C:/MES/Client/cache"
+  oa: "C:/ProgramData/CorpOA/cache"
+  chrome_webview: "C:/ProgramData/CorpOA/EBWebView/Default/Cache"
+
+# ------------------------------------------------------------------------------
+# 允许 network_repair(remap_share) 重新映射的企业只读/部门共享盘
+# ------------------------------------------------------------------------------
+allowed_share_mappings:
+  Z:: "\\\\fileserver.corp.local\\dept-share"
+  Y:: "\\\\fileserver.corp.local\\erp-templates"
