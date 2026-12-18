@@ -44,6 +44,21 @@ ssl_ca_certs: "/etc/lan-ops-mcp/certs/ca.crt"
 #   1) 只读能力令牌（用于 L1 只读 Shell 与 capture_screen 现场截图）
 #   2) 绑定目标命令 SHA-256 哈希的一次性写令牌（IT 管理员审批 L2 exec_shell 提案后签发）
 ed25519_private_key_path: "/etc/lan-ops-mcp/certs/hub_ed25519.key"
+# 生产模式（dev_mode=false）下若未配置持久化私钥，Hub 会拒绝启动：
+# 临时密钥每次重启都会变，导致所有内置旧公钥的 Agent 验签失败。
+
+# ------------------------------------------------------------------------------
+# 授权模型（双模式）
+#   managed       : 安装即纳管；每次调用由 Ed25519 能力令牌约束（默认，推荐）
+#   local_consent : 保留现场员工 15 分钟授权窗口；员工"紧急中止"后 Hub 立即拒绝 RPC
+authorization_mode: "managed"
+
+# ------------------------------------------------------------------------------
+# 自托管 AI 诊断（可选，留空即禁用 self_hosted_llm 模式，baseline_triage 仍可用）
+# 必须是 OpenAI 兼容接口；多模态模型可直接识别 capture_screen 截图
+self_hosted_llm_base_url: ""
+self_hosted_llm_model: ""
+self_hosted_llm_api_key: ""
 
 # ------------------------------------------------------------------------------
 # RBAC API Key 权限矩阵
@@ -235,11 +250,11 @@ runbooks:
     high_risk: true
     requires_user_approval: false
     allowed_params:
+      # 与 MCP schema 对齐：bash 无法经由 MCP 提案到达，故不列入
       shell:
         - "powershell"
         - "cmd"
-        - "bash"
         - "sh"
-      timeout_seconds:
+      timeout_sec:
         min: 1
-        max: 300
+        max: 120

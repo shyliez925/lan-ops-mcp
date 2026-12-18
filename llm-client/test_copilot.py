@@ -19,16 +19,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ops_copilot as oc
 
 
-def test_mcp_tools_conversion_all_12_tools() -> None:
-    """验证 12 个 MCP 工具能准确动态转换为 OpenAI tools schema。"""
-    assert len(oc.DRY_RUN_MCP_TOOLS) == 12
+def test_mcp_tools_conversion_all_15_tools() -> None:
+    """验证 15 个真实 MCP 工具能准确动态转换为 OpenAI tools schema。"""
+    assert len(oc.DRY_RUN_MCP_TOOLS) == 15
     converted = oc.mcp_tools_to_openai_tools(oc.DRY_RUN_MCP_TOOLS)
-    assert len(converted) == 12
+    assert len(converted) == 15
 
     names = [item["function"]["name"] for item in converted]
-    assert "get_disk_usage" in names
-    assert "propose_clean_temp" in names
-    assert sum(1 for n in names if n.startswith("propose_")) == 3
+    assert "get_host_health" in names
+    assert "propose_clear_client_cache" in names
+    assert sum(1 for n in names if n.startswith("propose_")) == 5
 
     for item in converted:
         assert item["type"] == "function"
@@ -210,7 +210,7 @@ def test_idempotent_http_retry_and_non_idempotent_no_retry() -> None:
 
     # tools/call 非幂等，503 时不应重试
     with pytest.raises(httpx.HTTPStatusError):
-        mcp_client.call_tool("propose_clean_temp", {"host_id": "h1"})
+        mcp_client.call_tool("propose_clear_client_cache", {"host_id": "h1"})
     assert mcp_attempts["tools/call"] == 1
 
     # LLM 调用遇 502/504 应自动重试
@@ -304,13 +304,13 @@ def test_multi_turn_react_loop_with_proposal_and_console_notice() -> None:
     result = copilot.run("排查 host-fin-01 磁盘爆满问题并给出修复建议")
 
     assert mcp_client.initialized is True
-    assert result.openai_tools_count == 12
+    assert result.openai_tools_count == 15
     assert result.turns_used == 3
     assert result.reached_max_turns is False
 
     # 验证调用顺序：先只读诊断，再提白名单提案
     called_names = [rec.tool_name for rec in result.tool_trace]
-    assert called_names == ["get_disk_usage", "get_recent_logs", "propose_clean_temp"]
+    assert called_names == ["get_host_health", "tail_app_logs", "propose_clear_client_cache"]
 
     # 验证所有回填给模型的 tool 消息均包裹在 <UNTRUSTED_ENDPOINT_DATA> 中
     turn2_messages = llm_client.received_messages[1]
@@ -351,7 +351,7 @@ def test_http_mcp_and_openai_protocol_roundtrip() -> None:
             )
         if method == "tools/call":
             tool_name = body["params"]["name"]
-            if tool_name == "get_host_sysinfo":
+            if tool_name == "get_host_health":
                 text = json.dumps({"host_id": "host-erp-02", "cpu_pct": 88.5})
             else:
                 text = json.dumps({"proposal_id": "prop-http-99", "status": "pending"})
@@ -372,7 +372,7 @@ def test_http_mcp_and_openai_protocol_roundtrip() -> None:
         assert request.headers.get("authorization") == "Bearer test-lan-key"
         body = json.loads(request.content.decode("utf-8"))
         assert body["model"] == "qwen2.5:14b"
-        assert len(body["tools"]) == 12
+        assert len(body["tools"]) == 15
 
         llm_turn["count"] += 1
         if llm_turn["count"] == 1:
@@ -384,7 +384,7 @@ def test_http_mcp_and_openai_protocol_roundtrip() -> None:
                         "id": "call_http_1",
                         "type": "function",
                         "function": {
-                            "name": "get_host_sysinfo",
+                            "name": "get_host_health",
                             "arguments": '{"host_id": "host-erp-02"}',
                         },
                     }
@@ -438,7 +438,7 @@ def test_http_mcp_and_openai_protocol_roundtrip() -> None:
 
     result = copilot.run("排查 host-erp-02 卡顿问题")
     assert mcp_methods_seen[:3] == ["initialize", "notifications/initialized", "tools/list"]
-    assert result.openai_tools_count == 12
+    assert result.openai_tools_count == 15
     assert len(result.proposals_created) == 1
     assert result.proposals_created[0]["proposal_id"] == "prop-http-99"
     assert "http://hub.lan:8000/" in result.answer
@@ -461,7 +461,7 @@ def test_max_turns_and_malformed_args_guard() -> None:
                         "id": "call_loop",
                         "type": "function",
                         "function": {
-                            "name": "get_disk_usage",
+                            "name": "get_host_health",
                             "arguments": "{not-valid-json",
                         },
                     }
@@ -485,7 +485,7 @@ def test_cli_dry_run_exit_zero(capsys: pytest.CaptureFixture[str]) -> None:
     rc = oc.main(["--dry-run"])
     assert rc == 0
     captured = capsys.readouterr().out
-    assert "已动态转换 MCP 工具数: 12" in captured
+    assert "已动态转换 MCP 工具数: 15" in captured
     assert "prop-dryrun-001" in captured
 
 

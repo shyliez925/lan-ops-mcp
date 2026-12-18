@@ -45,7 +45,7 @@ description: 局域网企业终端 AI 主动排障技能包。配合 Ops-MCP Hub
 
 ## 3. 高频企业故障排查速查
 
-- **Oracle / ERP 连不上（如 ORA-12541 / TNS 超时）**：`check_network_reachability(port=1521)` → `exec_readonly_shell(cmd, "tnsping <alias>")` → `read_app_config(config_key="oracle_tns")` → 检查本地代理与路由。
-- **打印服务卡死 / 无法出单**：`inspect_processes_services(name_filter="Spooler")` → `query_windows_events` → 如确认服务挂起，提交 `propose_restart_service(service_id="Spooler")`。
+- **Oracle / ERP 连不上（如 ORA-12541 / TNS 超时）**：`check_network_reachability(targets=["<db-host>:1521"])` → `exec_readonly_shell(cmd, "tnsping <alias>")` → `read_app_config(config_key="oracle_tns")` → 检查本地代理与路由。
+- **打印服务卡死 / 无法出单**：`inspect_processes_services(filter_name="Spooler")` → `query_windows_events` → 如确认服务挂起，提交 `propose_restart_service(service_id="Spooler")`。
 - **B/S 系统白屏或控件报错**：`capture_screen` 看浏览器报错 → `check_network_reachability` → 提交 `propose_clear_client_cache`。
 - **车间串口采集 / 地磅断数**：`inspect_processes_services` 查采集进程 → `tail_app_logs` 查串口报错 → 涉及老旧工控机时**仅输出诊断报告与人工操作步骤，谨慎提交重启类提案**。

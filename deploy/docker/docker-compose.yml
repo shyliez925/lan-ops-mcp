@@ -50,16 +50,18 @@ services:
       #       纯文本模型可在 ops_copilot.py 启动时传入 --no-vision 降级
       # ------------------------------------------------------------------------
       # 方案 A：对接内网 vLLM / SGLang (OpenAI 兼容多模态接口)
-      LLM_PROVIDER: "${LLM_PROVIDER:-vllm}"
-      OPENAI_BASE_URL: "${OPENAI_BASE_URL:-http://10.10.20.200:8000/v1}"
-      OPENAI_API_KEY: "${OPENAI_API_KEY:-EMPTY}"
-      LLM_MODEL: "${LLM_MODEL:-Qwen2.5-VL-32B-Instruct}"
+      # 变量名必须是 hub 实际读取的 OPS_HUB_LLM_*（见 hub/config.py env_map），
+      # 否则自托管诊断会静默保持未配置状态。
+      OPS_HUB_LLM_BASE_URL: "${OPS_HUB_LLM_BASE_URL:-http://10.10.20.200:8000/v1}"
+      OPS_HUB_LLM_API_KEY: "${OPS_HUB_LLM_API_KEY:-EMPTY}"
+      OPS_HUB_LLM_MODEL: "${OPS_HUB_LLM_MODEL:-Qwen2.5-VL-32B-Instruct}"
+      # 授权模型: managed(安装即纳管) | local_consent(需现场员工授权窗口)
+      OPS_HUB_AUTHORIZATION_MODE: "${OPS_HUB_AUTHORIZATION_MODE:-managed}"
 
       # 方案 B：对接内网 Ollama（取消注释并覆盖上方变量）
-      # LLM_PROVIDER: "ollama"
-      # OPENAI_BASE_URL: "http://10.10.20.201:11434/v1"
-      # OPENAI_API_KEY: "ollama"
-      # LLM_MODEL: "qwen2.5vl:7b"
+      # OPS_HUB_LLM_BASE_URL: "http://10.10.20.201:11434/v1"
+      # OPS_HUB_LLM_API_KEY: "ollama"
+      # OPS_HUB_LLM_MODEL: "qwen2.5vl:7b"
     volumes:
       # 持久化 SQLite 审计日志与主机注册元数据
       - ops_hub_data:/var/lib/lan-ops-mcp

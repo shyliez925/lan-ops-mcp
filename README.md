@@ -20,7 +20,7 @@ lan-ops-mcp/
 │   ├── cmd/ops-agent/          # 端侧主程序入口
 │   ├── internal/auth/          # Ed25519 能力令牌验签、防重放与本地状态控制
 │   ├── internal/config/        # 白名单与 Hub Ed25519 公钥配置解析（YAML / JSON）
-│   ├── internal/diag/          # 只读诊断采集（健康、网络、进程、日志、事件、配置、截图/OCR、L1 只读 Shell）
+│   ├── internal/diag/          # 只读诊断采集（健康、网络、进程、日志、事件、配置、全屏截图、L1 只读 Shell）
 │   └── internal/runbook/       # 受控白名单自愈与 L2 Shell 执行器（L3 高危命令硬拦截）
 ├── console/                    # IT 审批运维控制台（纯静态 HTML/JS/CSS，支持 L2 Shell 高亮与截图预览）
 ├── llm-client/                 # 内网私有模型多模态 Copilot 客户端（ops_copilot.py，支持 ImageContent 透传与 --no-vision）
@@ -44,6 +44,12 @@ lan-ops-mcp/
    - **L1（只读诊断 Shell · `exec_readonly_shell`）**：仅允许只读查询类命令，凭只读能力令牌直达，支持查看目录、文件、网络、进程与服务状态；
    - **L2（受控变更 Shell · `propose_shell_command` / `exec_shell`）**：大模型仅可提交提案，IT 管理员在控制台高亮核对完整 `shell` + `command` 与高危提醒后一键批准下发，并返回结构化 `stdout` / `stderr` / `exit_code` 回执；
    - **L3（高危禁区命令）**：格式化磁盘、清空系统目录、关闭安全防护、修改凭据库/植入后门等毁灭性或提权命令，在网关与端侧双重硬拦截，严禁执行。
+5. **双模式授权（`authorization_mode`）**：
+   - `managed`（默认）：安装即纳管，每调用一次都由 Ed25519 能力令牌约束；
+   - `local_consent`：保留现场员工 15 分钟授权窗口，员工点"紧急中止"后 Hub 侧立即拒绝后续 RPC（配置 `hub.yaml` 的 `authorization_mode: local_consent` 或环境变量 `OPS_HUB_AUTHORIZATION_MODE`）。
+   两种模式下，L2 变更仍必须经 it_admin 人工审批，L3 红线在网关与端侧双重硬拦截。
+6. **自托管诊断（可选）**：`POST /api/diag/trigger`（仅 it_admin）或端侧本地页"一键诊断"按钮可创建诊断工单，支持两种模式——`baseline_triage`（确定性证据采集 + Markdown 报告）与 `self_hosted_llm`（对接内网 OpenAI 兼容模型跑受限 ReAct 循环，工具集仅限只读与提案）。配置键为 `self_hosted_llm_base_url` / `self_hosted_llm_model` / `self_hosted_llm_api_key`。
+
 4. **截图直传多模态模型（MCP `ImageContent`）**：`capture_screen` 截取终端报错现场画面并以标准 MCP `ImageContent`（`{"type": "image", "mimeType": "image/jpeg", "data": "..."}`）返回；Web 控制台直接渲染可放大预览的截图卡片，`llm-client/ops_copilot.py` 自动封装为 OpenAI 兼容 `image_url` 透传给内网多模态模型（如 Qwen2.5-VL / Qwen3-VL），同时提供 `--no-vision` 开关用于纯文本模型平滑降级。
 
 ---
@@ -71,6 +77,11 @@ OPS_HUB_HOST=127.0.0.1 OPS_HUB_DEV_MODE=true OPS_HUB_MTLS_ENABLED=false python3 
 
 ```bash
 cd lan-ops-mcp/agent
+
+# 推荐：先跑标准验证（build + gofmt + vet + test 一键完成）
+bash scripts/verify.sh          # Linux / macOS / Git Bash
+# scriptserify.bat           # Windows cmd
+
 go build -o ops-agent ./cmd/ops-agent
 
 # 基于模板生成本地联调配置（仅本地 dev_mode 测试可改为 ws://，生产必须使用 wss://）
@@ -110,6 +121,16 @@ python3 ops_copilot.py --dry-run
 输入示例指令：`看看 pc-mes-001 当前报错画面，用只读 Shell 排查一下服务和端口，如需重启或修复请提交 Shell 变更提案`。模型会自动调用 `capture_screen` / `exec_readonly_shell` 取证，并在需要变更时调用 `propose_shell_command` 提交提案至 Web 控制台由 IT 管理员审批执行。
 
 ---
+
+## 二·五、代码验证
+
+```bash
+cd lan-ops-mcp/agent && bash scripts/verify.sh
+```
+
+脚本会依次执行 `go build` → `gofmt -l`（要求无输出）→ `go vet -unsafeptr=false` → `go test ./...`。
+
+> **关于 `-unsafeptr=false`**：`capture_windows.go` 用 `CreateDIBSection` 取 GDI 分配的像素缓冲区指针后转 `unsafe.Pointer` 逐像素读取（Windows 屏幕捕获的标准做法，缓冲区生命周期由 GDI 管理而非 Go GC）。该转换已隔离在单个带 `//go:nocheckptr` 的 `copyDIBToRGBA` 函数内，指针在 `defer DeleteObject` 前始终有效。`unsafeptr` 分析器无法证明这类 syscall 缓冲区的安全性，只能保守告警，因此仅关闭该单一分析器，**其余 vet 检查全部保持开启**。
 
 ## 三、Windows 10 LTSC / Windows 11 交叉编译与 AD GPO 批量部署
 
@@ -237,7 +258,7 @@ OPS_HUB_BIND_IP=10.10.20.100 docker compose -f deploy/docker/docker-compose.yml 
 | 只读诊断 | `query_windows_events` | 只读 | 查询 Windows 应用程序/系统事件日志中的近期错误与告警 |
 | 只读诊断 | `read_app_config` | 只读 | 按白名单逻辑键读取客户端配置文件内容（自动脱敏凭据） |
 | 多模态取证 | `capture_screen` | 只读（Ed25519 只读令牌） | 截取终端当前屏幕报错画面，以 MCP `ImageContent`（`image/jpeg`）直传多模态模型与控制台 |
-| 只读取证 | `capture_error_window_ocr` | 只读 | 截取前台报错弹窗并在本地执行 OCR 提取文字（纯文本模型可用） |
+| 只读取证 | `capture_error_window_ocr` | 只读 | `capture_screen` 的兼容别名，返回截图图片（不再做 OCR 文字提取） |
 | L1 只读 Shell | `exec_readonly_shell` | L1 只读（Ed25519 只读令牌） | 在目标主机执行受只读白名单保护的诊断命令（查目录/文件/进程/网络状态） |
 | L2 变更 Shell | `propose_shell_command` | L2 高危提案（需 IT 审批） | 提交 `exec_shell` 变更命令提案，IT 管理员核对完整命令批准后签发绑定命令哈希的一次性写令牌执行 |
 | 受控自愈 | `propose_restart_service` | 高危提案（需 IT 审批） | 提交白名单服务重启提案（如 `Spooler`、`MESSerialCollector`），审批后执行 |

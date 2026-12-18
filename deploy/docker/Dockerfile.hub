@@ -40,7 +40,8 @@ RUN set -eux; \
         "pydantic==2.13.5" \
         "PyYAML==6.0" \
         "websockets==17.2" \
-        "httpx==0.23.3"
+        "httpx==0.23.3" \
+        "cryptography==50.0.1"
 
 # 内置兼容 TLS / 强制 mTLS 与纯 HTTP 的健康检查脚本
 RUN cat <<'EOF' > /usr/local/bin/hub-healthcheck.py

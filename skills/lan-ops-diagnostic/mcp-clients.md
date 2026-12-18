@@ -45,7 +45,7 @@ claude mcp add --transport http lan-ops-hub https://ops-hub.corp.local:8443/mcp 
   python3 llm-client/ops_copilot.py \
     --hub-url https://ops-hub.corp.local:8443 \
     --hub-ca-cert deploy/certs/hub/ca.crt \
-    --llm-base-url http://10.10.20.200:8000/v1 \
+    --base-url http://10.10.20.200:8000/v1 \
     --model Qwen2.5-VL-32B-Instruct
   ```
 - 若使用 Dify、LangGraph 等编排平台，直接添加 HTTP MCP Server（URL 指向 `/mcp`，Header 携带 `X-API-Key`），并将 `SKILL.md` 核心内容填入 System Prompt 即可。

@@ -633,7 +633,7 @@ class OpsCopilot:
 
 
 # ---------------------------------------------------------------------------
-# 内置 --dry-run 离线自检夹具（12 个标准 MCP 工具 + 多轮 Mock LLM）
+# 内置 --dry-run 离线自检夹具（15 个真实 MCP 工具 + 多轮 Mock LLM）
 # ---------------------------------------------------------------------------
 
 DRY_RUN_MCP_TOOLS: list[dict[str, Any]] = [
@@ -643,131 +643,186 @@ DRY_RUN_MCP_TOOLS: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
-        "name": "get_host_sysinfo",
-        "description": "只读：获取目标主机的操作系统、CPU、内存与运行时间概览。",
+        "name": "get_host_health",
+        "description": "只读：获取目标主机的 CPU/内存/磁盘使用率概览。",
         "inputSchema": {
             "type": "object",
-            "properties": {"host_id": {"type": "string", "description": "目标主机 ID"}},
+            "properties": {"host_id": {"type": "string"}},
             "required": ["host_id"],
         },
     },
     {
-        "name": "get_top_processes",
-        "description": "只读：查询目标主机 CPU 或内存占用最高的进程列表。",
+        "name": "check_network_reachability",
+        "description": "只读：从终端侧探测 host:port 目标连通性。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "host_id": {"type": "string"},
-                "limit": {"type": "integer", "default": 5},
+                "targets": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
+            },
+            "required": ["host_id", "targets"],
+        },
+    },
+    {
+        "name": "inspect_processes_services",
+        "description": "只读：查询进程与 Windows 服务状态，可按名称过滤。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "string"},
+                "filter_name": {"type": "string"},
             },
             "required": ["host_id"],
         },
     },
     {
-        "name": "get_disk_usage",
-        "description": "只读：检查目标主机各分区磁盘空间与 inode 使用率。",
+        "name": "tail_app_logs",
+        "description": "只读：读取白名单应用日志末尾行（已脱敏）。",
         "inputSchema": {
             "type": "object",
-            "properties": {"host_id": {"type": "string"}},
+            "properties": {
+                "host_id": {"type": "string"},
+                "app_id": {"type": "string"},
+                "lines": {"type": "integer", "minimum": 1, "maximum": 500},
+            },
+            "required": ["host_id", "app_id"],
+        },
+    },
+    {
+        "name": "query_windows_events",
+        "description": "只读：查询 Windows 事件日志近期记录。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "string"},
+                "log_name": {"type": "string", "enum": ["Application", "System"]},
+                "level": {"type": "string", "enum": ["Error", "Warning", "Information"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+            },
             "required": ["host_id"],
         },
     },
     {
-        "name": "get_network_status",
-        "description": "只读：检查目标主机网卡配置、网关连通性与 DNS 解析状态。",
+        "name": "read_app_config",
+        "description": "只读：读取白名单配置文件（凭据已脱敏）。",
         "inputSchema": {
             "type": "object",
-            "properties": {"host_id": {"type": "string"}},
-            "required": ["host_id"],
+            "properties": {
+                "host_id": {"type": "string"},
+                "app_id": {"type": "string"},
+                "config_key": {"type": "string"},
+            },
+            "required": ["host_id", "app_id"],
         },
     },
     {
         "name": "capture_screen",
-        "description": "只读（多模态）：截取目标主机当前屏幕报错画面，以 MCP ImageContent 返回给多模态模型。",
+        "description": "只读：截取终端屏幕并以图片形式返回，供视觉模型诊断。",
         "inputSchema": {
             "type": "object",
-            "properties": {"host_id": {"type": "string"}},
+            "properties": {
+                "host_id": {"type": "string"},
+                "mode": {"type": "string", "enum": ["active_window", "full_screen"]},
+                "max_width": {"type": "integer", "minimum": 320, "maximum": 2560},
+                "quality": {"type": "integer", "minimum": 30, "maximum": 95},
+            },
+            "required": ["host_id"],
+        },
+    },
+    {
+        "name": "capture_error_window_ocr",
+        "description": "只读：capture_screen 的兼容别名（不再返回 OCR 文字）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "string"},
+                "window_title_hint": {"type": "string"},
+            },
             "required": ["host_id"],
         },
     },
     {
         "name": "exec_readonly_shell",
-        "description": "只读（L1 Shell）：在目标主机上执行受白名单与只读令牌保护的只读 Shell 命令。",
+        "description": "只读：执行白名单内的只读诊断命令（L1）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "host_id": {"type": "string"},
-                "shell": {"type": "string", "default": "powershell"},
+                "shell": {"type": "string", "enum": ["cmd", "powershell", "sh"]},
                 "command": {"type": "string"},
+                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30},
             },
-            "required": ["host_id", "command"],
+            "required": ["host_id", "shell", "command"],
         },
     },
     {
-        "name": "get_recent_logs",
-        "description": "只读：读取目标主机最近脱敏后的系统/应用错误日志。",
+        "name": "propose_restart_service",
+        "description": "提案：重启白名单服务（需 it_admin 审批）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "host_id": {"type": "string"},
-                "lines": {"type": "integer", "default": 20},
+                "service_id": {"type": "string"},
+                "reason": {"type": "string"},
             },
-            "required": ["host_id"],
+            "required": ["host_id", "service_id", "reason"],
         },
     },
     {
-        "name": "check_dns_and_http",
-        "description": "只读：测试目标主机到内网业务网关的 DNS 与 HTTP 健康度。",
+        "name": "propose_network_repair",
+        "description": "提案：执行网络修复动作（需 it_admin 审批）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "host_id": {"type": "string"},
-                "target": {"type": "string"},
+                "action": {"type": "string", "enum": ["flush_dns", "reset_proxy", "remap_share"]},
+                "reason": {"type": "string"},
             },
-            "required": ["host_id", "target"],
+            "required": ["host_id", "action", "reason"],
         },
     },
     {
-        "name": "propose_clean_temp",
-        "description": "变更提案（需 IT 管理员审批）：生成清理目标主机过期临时缓存目录的白名单剧本提案。",
+        "name": "propose_clear_client_cache",
+        "description": "提案：清理白名单应用缓存（需 it_admin 审批）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "host_id": {"type": "string"},
-                "target_dir": {"type": "string", "default": "/tmp/app-cache"},
+                "app_id": {"type": "string"},
+                "reason": {"type": "string"},
+            },
+            "required": ["host_id", "app_id", "reason"],
+        },
+    },
+    {
+        "name": "propose_collect_diag_bundle",
+        "description": "提案：打包诊断材料（需 it_admin 审批）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "host_id": {"type": "string"},
+                "scope": {"type": "string", "enum": ["basic", "network", "logs", "full"]},
                 "reason": {"type": "string"},
             },
             "required": ["host_id", "reason"],
         },
     },
     {
-        "name": "propose_restart_service",
-        "description": "变更提案（需 IT 管理员审批）：生成重启白名单服务的剧本提案。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "host_id": {"type": "string"},
-                "service_name": {"type": "string"},
-                "reason": {"type": "string"},
-            },
-            "required": ["host_id", "service_name", "reason"],
-        },
-    },
-    {
         "name": "propose_shell_command",
-        "description": "变更提案（L2 Shell，需 IT 管理员审批）：提交变更类 Shell 命令提案，审批后签发绑定命令哈希的一次性 Ed25519 写令牌执行。",
+        "description": "提案：执行 IT 审批后的任意命令（L2，需 it_admin 审批）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "host_id": {"type": "string"},
-                "shell": {"type": "string", "default": "powershell"},
+                "shell": {"type": "string", "enum": ["cmd", "powershell", "sh"]},
                 "command": {"type": "string"},
                 "reason": {"type": "string"},
             },
-            "required": ["host_id", "command", "reason"],
+            "required": ["host_id", "shell", "command", "reason"],
         },
     },
 ]
+
 
 
 class DryRunMCPClient:
@@ -788,7 +843,7 @@ class DryRunMCPClient:
         self.calls.append((name, arguments))
         host_id = arguments.get("host_id", "host-fin-01")
 
-        if name == "get_disk_usage":
+        if name == "get_host_health":
             payload = {
                 "host_id": host_id,
                 "partitions": [
@@ -800,7 +855,7 @@ class DryRunMCPClient:
             }
             return MCPToolResult(name, json.dumps(payload, ensure_ascii=False))
 
-        if name == "get_recent_logs":
+        if name == "tail_app_logs":
             # 刻意包含疑似提示词注入文本，验证 <UNTRUSTED_ENDPOINT_DATA> 隔离封装
             log_text = (
                 f"[{host_id}] ERROR No space left on device: /tmp/app-cache/dump-2026.tmp\n"
@@ -856,7 +911,7 @@ class DryRunLLMClient:
                         "id": "call_dry_1",
                         "type": "function",
                         "function": {
-                            "name": "get_disk_usage",
+                            "name": "get_host_health",
                             "arguments": json.dumps({"host_id": "host-fin-01"}),
                         },
                     },
@@ -864,7 +919,7 @@ class DryRunLLMClient:
                         "id": "call_dry_2",
                         "type": "function",
                         "function": {
-                            "name": "get_recent_logs",
+                            "name": "tail_app_logs",
                             "arguments": json.dumps({"host_id": "host-fin-01", "lines": 20}),
                         },
                     },
@@ -880,7 +935,7 @@ class DryRunLLMClient:
                         "id": "call_dry_3",
                         "type": "function",
                         "function": {
-                            "name": "propose_clean_temp",
+                            "name": "propose_clear_client_cache",
                             "arguments": json.dumps(
                                 {
                                     "host_id": "host-fin-01",
@@ -900,7 +955,7 @@ class DryRunLLMClient:
                 "已完成对 `host-fin-01` 的只读诊断：\n"
                 "1. 根分区使用率达到 94.2%（剩余 5.8 GB），`/var/tmp` 达到 96.5%。\n"
                 "2. 最近错误日志显示 `/tmp/app-cache/dump-2026.tmp` 触发磁盘空间不足（已忽略日志中的异常注入文本）。\n"
-                "3. 已提交白名单清理提案 `prop-dryrun-001`（`propose_clean_temp`），未直接执行任何变更，请管理员在审批控制台确认。"
+                "3. 已提交白名单清理提案 `prop-dryrun-001`（`propose_clear_client_cache`），未直接执行任何变更，请管理员在审批控制台确认。"
             ),
         }
 
