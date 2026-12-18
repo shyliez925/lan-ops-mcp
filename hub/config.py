@@ -124,6 +124,13 @@ class HubConfig(BaseModel):
     ed25519_private_key_path: Optional[str] = Field(default=None)
     ed25519_private_key_b64: Optional[str] = Field(default=None)
 
+    # Authorization model for agents.
+    #  - "managed"       : install-as-managed. Registered hosts are trusted for RPCs and
+    #                      Ed25519 capability tokens are the per-call control.
+    #  - "local_consent" : the endpoint employee must grant a session window before any
+    #                      RPC is allowed (agents running legacy local authorization).
+    authorization_mode: str = Field(default="managed")
+
     # RBAC API keys (no hardcoded defaults)
     api_keys: Dict[str, ApiKeyEntry] = Field(default_factory=dict)
 
@@ -149,6 +156,10 @@ class HubConfig(BaseModel):
     @model_validator(mode="after")
     def enforce_security_defaults(self) -> "HubConfig":
         """Enforce safe bind address in dev_mode and strict API key presence in production."""
+        if self.authorization_mode not in ("managed", "local_consent"):
+            raise ValueError(
+                f"authorization_mode must be 'managed' or 'local_consent', got {self.authorization_mode!r}"
+            )
         if self.dev_mode and self.host == "0.0.0.0":
             logger.warning(
                 "\033[1;33m[SECURITY WARNING] dev_mode=True with host=0.0.0.0 is prohibited; "
@@ -260,6 +271,7 @@ def load_config(config_path: Optional[str] = None) -> HubConfig:
         "OPS_HUB_SSL_CA_CERTS": ("ssl_ca_certs", str),
         "OPS_HUB_ED25519_PRIVATE_KEY_PATH": ("ed25519_private_key_path", str),
         "OPS_HUB_ED25519_PRIVATE_KEY_B64": ("ed25519_private_key_b64", str),
+        "OPS_HUB_AUTHORIZATION_MODE": ("authorization_mode", str),
         "OPS_HUB_DB_PATH": ("db_path", str),
         "OPS_HUB_RPC_TIMEOUT": ("rpc_timeout_seconds", float),
         "OPS_HUB_HEARTBEAT_TIMEOUT": ("heartbeat_timeout_seconds", float),

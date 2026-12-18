@@ -181,10 +181,20 @@ class CapabilitySigner:
 
     @classmethod
     def from_config(cls, config: Any) -> "CapabilitySigner":
-        return cls(
+        signer = cls(
             private_key_path=getattr(config, "ed25519_private_key_path", None),
             private_key_b64=getattr(config, "ed25519_private_key_b64", None),
         )
+        # In production a fresh ephemeral key breaks every agent that pinned the previous
+        # public key: all managed RPCs start failing with capability_invalid_signature after
+        # a restart, with no obvious cause. Refuse to start instead.
+        if signer.is_ephemeral and not getattr(config, "dev_mode", False):
+            raise ValueError(
+                "No persistent Ed25519 signing key configured (ed25519_private_key_path or "
+                "ed25519_private_key_b64). An ephemeral key would invalidate every agent's "
+                "pinned hub public key on restart. Set dev_mode=True to allow it."
+            )
+        return signer
 
     @property
     def is_ephemeral(self) -> bool:

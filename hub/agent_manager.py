@@ -57,6 +57,8 @@ class ConnectedAgent:
     last_heartbeat: str = field(default_factory=utc_now_iso)
     managed: bool = True
     authorized: bool = True
+    # Hub-side authorization model governing this host: "managed" | "local_consent".
+    auth_mode: str = "managed"
     session_token: Optional[str] = None
     session_id: Optional[str] = None
     expires_at: Optional[str] = None
@@ -64,7 +66,7 @@ class ConnectedAgent:
     session_source: Optional[str] = None
 
     def is_currently_authorized(self) -> bool:
-        """Managed hosts are authorized immediately upon authenticated registration."""
+        """Managed hosts are authorized on registration; local-consent hosts need a session."""
         if self.expires_at:
             try:
                 exp = parse_iso_datetime(self.expires_at)
@@ -76,6 +78,11 @@ class ConnectedAgent:
                     self.session_source = None
             except Exception:
                 pass
+        if self.auth_mode == "local_consent":
+            # Every RPC requires a live employee-granted window.
+            return bool(
+                self.managed and self.authorized and self.session_id and self.expires_at
+            )
         return bool(self.managed and self.authorized)
 
     def to_public_dict(self) -> Dict[str, Any]:
@@ -152,6 +159,10 @@ class AgentManager:
         self._send_locks: Dict[str, asyncio.Lock] = {}
         self._cleanup_task: Optional[asyncio.Task[None]] = None
         self._diag_trigger: Optional[Callable[[str, str, str], Dict[str, Any]]] = None
+
+    def _auth_mode(self) -> str:
+        """Return the configured authorization model ("managed" | "local_consent")."""
+        return getattr(self.config, "authorization_mode", "managed")
 
     def set_diag_trigger(
         self, handler: Optional[Callable[[str, str, str], Dict[str, Any]]]
@@ -420,11 +431,19 @@ class AgentManager:
                 existing.dept = str(msg.get("dept") or existing.dept)
                 existing.os = str(msg.get("os") or existing.os)
                 existing.agent_version = str(msg.get("agent_version") or existing.agent_version)
+                existing.auth_mode = self._auth_mode()
                 existing.managed = True
-                existing.authorized = True
+                # In local-consent mode a re-registering agent starts unauthorized again.
+                existing.authorized = existing.auth_mode == "managed"
                 existing.last_heartbeat = utc_now_iso()
                 await websocket.send_json(
-                    {"type": "register_ack", "ok": True, "host_id": bound_host_id, "managed": True}
+                    {
+                        "type": "register_ack",
+                        "ok": True,
+                        "host_id": bound_host_id,
+                        "managed": True,
+                        "auth_mode": existing.auth_mode,
+                    }
                 )
                 return bound_host_id
 
@@ -433,7 +452,8 @@ class AgentManager:
         if previous is not None and previous.websocket is not websocket:
             self._fail_pending_rpcs(bound_host_id, "Agent reconnected")
 
-        # Install-as-managed: authenticated Agent is immediately managed & authorized upon register
+        auth_mode = self._auth_mode()
+        # Managed mode authorizes on install; local-consent mode waits for an employee grant.
         agent = ConnectedAgent(
             host_id=bound_host_id,
             hostname=str(msg.get("hostname") or bound_host_id),
@@ -442,7 +462,8 @@ class AgentManager:
             agent_version=str(msg.get("agent_version") or "0.0.0"),
             websocket=websocket,
             managed=True,
-            authorized=True,
+            authorized=(auth_mode == "managed"),
+            auth_mode=auth_mode,
             session_token=None,
             session_id=None,
             expires_at=None,
@@ -466,7 +487,13 @@ class AgentManager:
             },
         )
         await websocket.send_json(
-            {"type": "register_ack", "ok": True, "host_id": bound_host_id, "managed": True}
+            {
+                "type": "register_ack",
+                "ok": True,
+                "host_id": bound_host_id,
+                "managed": True,
+                "auth_mode": auth_mode,
+            }
         )
         return bound_host_id
 
@@ -626,6 +653,9 @@ class AgentManager:
             agent.expires_at = None
             agent.session_user = None
             agent.session_source = None
+            # An employee pressing "紧急中止" must stop hub-side RPCs in local-consent mode.
+            if agent.auth_mode == "local_consent":
+                agent.authorized = False
 
             await asyncio.to_thread(
                 self.audit.log_event,

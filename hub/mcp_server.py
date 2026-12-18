@@ -41,6 +41,10 @@ except ImportError:
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 
+# Upper bound on a screenshot's base64 payload (~1.5 MiB decoded). Beyond this the hub
+# rejects the capture instead of forwarding it and blowing out the model's context window.
+MAX_IMAGE_B64_CHARS = 2 * 1024 * 1024
+
 READ_ONLY_TOOLS = (
     "list_authorized_hosts",
     "get_host_health",
@@ -728,6 +732,16 @@ class MCPServer:
                     return _tool_error_result("SHELL_POLICY_DENIED", policy_reason)
 
             rpc_params = {k: v for k, v in cleaned_args.items() if k != "host_id"}
+            # Contract fixes: the agent-side JSON field names differ from the MCP schema.
+            # inspect_processes_services: MCP uses filter_name, the agent decodes `name`.
+            if tool_name == "inspect_processes_services" and "filter_name" in rpc_params:
+                rpc_params["name"] = rpc_params.pop("filter_name")
+            # check_network_reachability: MCP takes a list of host:port targets while the
+            # agent accepts one {host, port, timeout_ms} per call, so fan out and aggregate.
+            network_targets = None
+            if tool_name == "check_network_reachability":
+                network_targets = rpc_params.pop("targets", None)
+
             cap_token = self.capability_signer.issue_token(
                 host_id=host_id,
                 scope="read_only",
@@ -737,13 +751,38 @@ class MCPServer:
             )
 
             try:
-                rpc_resp = await self.agent_manager.call_agent(
-                    host_id,
-                    method=tool_name,
-                    params=rpc_params,
-                    capability_token=cap_token,
-                    require_auth=True,
-                )
+                if network_targets is not None:
+                    probe_results = []
+                    for target in network_targets:
+                        host_part, _, port_part = target.rpartition(":")
+                        if not port_part.isdigit():
+                            host_part, port_part = target, "80"
+                        per_token = self.capability_signer.issue_token(
+                            host_id=host_id,
+                            scope="read_only",
+                            method=tool_name,
+                            operator=actor,
+                            cmd_sha256="",
+                        )
+                        per_resp = await self.agent_manager.call_agent(
+                            host_id,
+                            method=tool_name,
+                            params={"host": host_part, "port": int(port_part), "timeout_ms": 3000},
+                            capability_token=per_token,
+                            require_auth=True,
+                        )
+                        data = dict(per_resp.get("data", {}))
+                        data["target"] = target
+                        probe_results.append(data)
+                    rpc_resp = {"data": {"results": probe_results}}
+                else:
+                    rpc_resp = await self.agent_manager.call_agent(
+                        host_id,
+                        method=tool_name,
+                        params=rpc_params,
+                        capability_token=cap_token,
+                        require_auth=True,
+                    )
             except UnauthorizedHostError as exc:
                 await asyncio.to_thread(
                     self.audit.log_event,
@@ -803,6 +842,22 @@ class MCPServer:
             ):
                 image_b64 = raw_data["image_base64"].strip()
                 mime_type = str(raw_data.get("mime_type") or "image/jpeg").strip()
+                # Cap the payload before it reaches the model: an unbounded screenshot can
+                # blow out the LLM context window. 2 MiB of base64 ≈ 1.5 MiB of JPEG.
+                if len(image_b64) > MAX_IMAGE_B64_CHARS:
+                    await asyncio.to_thread(
+                        self.audit.log_event,
+                        actor=actor,
+                        action="mcp_tool_error",
+                        host_id=host_id,
+                        tool_or_runbook=tool_name,
+                        status="ERROR",
+                        details={"error": "image_too_large", "image_bytes_b64": len(image_b64)},
+                    )
+                    return _tool_error_result(
+                        "IMAGE_TOO_LARGE",
+                        "Screenshot exceeds the hub size limit; retry with a smaller max_width or quality.",
+                    )
                 meta_obj = {k: v for k, v in raw_data.items() if k != "image_base64"}
                 redacted_meta, count_obj = redact_data(meta_obj)
                 serialized_meta = json.dumps(redacted_meta, ensure_ascii=False)

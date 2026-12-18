@@ -46,6 +46,9 @@ AGENT_TOKENS = {
     "pc-mes-08": "agent-secret-mes-08",
     "pc-demo-1": "agent-secret-demo-1",
     "pc-timeout-1": "agent-secret-timeout-1",
+    "pc-contract-01": "agent-secret-contract-01",
+    "pc-consent-01": "agent-secret-consent-01",
+    "pc-managed-01": "agent-secret-managed-01",
 }
 
 
@@ -55,6 +58,21 @@ def default_strong_keys() -> Dict[str, ApiKeyEntry]:
         STRONG_ADMIN_KEY: ApiKeyEntry(name="it-ops-admin", role="it_admin"),
         STRONG_AUDITOR_KEY: ApiKeyEntry(name="security-auditor", role="auditor"),
     }
+
+
+def _write_test_ed25519_key(path: Path) -> None:
+    """Write a throwaway Ed25519 private key in PKCS8 PEM for test hub configs."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ed25519
+
+    key = ed25519.Ed25519PrivateKey.generate()
+    pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(pem)
 
 
 def make_test_app(
@@ -72,12 +90,21 @@ def make_test_app(
     self_hosted_llm_base_url: Optional[str] = None,
     self_hosted_llm_model: Optional[str] = None,
     self_hosted_llm_api_key: Optional[str] = None,
+    authorization_mode: str = "managed",
 ):
+    # Production mode refuses an ephemeral signing key, so give every test app a real
+    # key file on disk unless the caller supplies one or runs in dev_mode.
+    if ed25519_private_key_path is None and ed25519_private_key_b64 is None and not dev_mode:
+        key_path = tmp_path / "hub_ed25519.key"
+        _write_test_ed25519_key(key_path)
+        ed25519_private_key_path = str(key_path)
+
     cfg = HubConfig(
         host="127.0.0.1",
         port=8080,
         dev_mode=dev_mode,
         mtls_enabled=mtls_enabled,
+        authorization_mode=authorization_mode,
         ed25519_private_key_path=ed25519_private_key_path,
         ed25519_private_key_b64=ed25519_private_key_b64,
         self_hosted_llm_base_url=self_hosted_llm_base_url,
@@ -1765,3 +1792,197 @@ def test_self_hosted_diag_llm_react_loop_and_rest_trigger(tmp_path: Path, monkey
                 stop_event.set()
                 ws.close()
                 worker.join(timeout=2.0)
+
+
+# ----------------------------------------------------------------------
+# 10. Hub <-> Agent contract locks (field names must match the Go structs)
+# ----------------------------------------------------------------------
+def test_contract_field_names_match_agent_structs(tmp_path: Path):
+    """Lock the wire field names the Go agent decodes.
+
+    The agent decodes `name` for process filtering and one {host,port,timeout_ms}
+    per network probe; the MCP schema exposes `filter_name` and `targets`. A silent
+    mismatch is how these tools broke before, so assert the translated payloads.
+    """
+    app = make_test_app(tmp_path, dev_mode=False)
+    mcp_headers = {"X-API-Key": STRONG_MCP_KEY}
+
+    received: List[Dict[str, Any]] = []
+    stop = threading.Event()
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/agent", headers=ws_headers("pc-contract-01")) as ws:
+            ws.send_json(
+                {
+                    "type": "register",
+                    "host_id": "pc-contract-01",
+                    "hostname": "CONTRACT-PC",
+                    "dept": "QA",
+                    "os": "Windows 10",
+                    "agent_version": "2.0.0",
+                }
+            )
+            assert ws.receive_json()["ok"] is True
+
+            def responder() -> None:
+                while not stop.is_set():
+                    try:
+                        msg = ws.receive_json()
+                    except Exception:
+                        break
+                    if msg.get("type") != "rpc_request":
+                        continue
+                    received.append(msg)
+                    ws.send_json(
+                        {
+                            "type": "rpc_response",
+                            "req_id": msg["req_id"],
+                            "ok": True,
+                            "data": {"host": "x", "port": 0, "reachable": True, "latency_ms": 1},
+                        }
+                    )
+
+            threading.Thread(target=responder, daemon=True).start()
+
+            r = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "inspect_processes_services",
+                        "arguments": {"host_id": "pc-contract-01", "filter_name": "Spooler"},
+                    },
+                },
+                headers=mcp_headers,
+            )
+            assert r.status_code == 200
+
+            r = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "check_network_reachability",
+                        "arguments": {
+                            "host_id": "pc-contract-01",
+                            "targets": ["10.1.1.5:1521", "fileserver"],
+                        },
+                    },
+                },
+                headers=mcp_headers,
+            )
+            assert r.status_code == 200
+            body = r.json()
+            assert body["result"]["isError"] is False
+            assert "results" in body["result"]["content"][0]["text"]
+
+            stop.set()
+
+    process_rpcs = [m for m in received if m["method"] == "inspect_processes_services"]
+    assert process_rpcs, "inspect_processes_services RPC was never sent"
+    assert process_rpcs[0]["params"].get("name") == "Spooler"
+    assert "filter_name" not in process_rpcs[0]["params"]
+
+    net_rpcs = [m for m in received if m["method"] == "check_network_reachability"]
+    assert len(net_rpcs) == 2, f"expected one RPC per target, got {len(net_rpcs)}"
+    assert net_rpcs[0]["params"]["host"] == "10.1.1.5"
+    assert net_rpcs[0]["params"]["port"] == 1521
+    assert "targets" not in net_rpcs[0]["params"]
+    assert net_rpcs[1]["params"]["host"] == "fileserver"
+    assert net_rpcs[1]["params"]["port"] == 80
+
+
+# ----------------------------------------------------------------------
+# 11. Dual-mode authorization
+# ----------------------------------------------------------------------
+def test_local_consent_mode_blocks_rpcs_without_session(tmp_path: Path):
+    """In local_consent mode a registered-but-not-granted host must be refused."""
+    app = make_test_app(tmp_path, dev_mode=False, authorization_mode="local_consent")
+    mcp_headers = {"X-API-Key": STRONG_MCP_KEY}
+
+    received: List[Dict[str, Any]] = []
+    stop = threading.Event()
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/agent", headers=ws_headers("pc-consent-01")) as ws:
+            ws.send_json(
+                {
+                    "type": "register",
+                    "host_id": "pc-consent-01",
+                    "hostname": "CONSENT-PC",
+                    "dept": "QA",
+                    "os": "Windows 10",
+                    "agent_version": "2.0.0",
+                }
+            )
+            ack = ws.receive_json()
+            assert ack["ok"] is True
+            assert ack.get("auth_mode") == "local_consent"
+
+            def responder() -> None:
+                while not stop.is_set():
+                    try:
+                        msg = ws.receive_json()
+                    except Exception:
+                        break
+                    if msg.get("type") == "rpc_request":
+                        received.append(msg)
+                        ws.send_json(
+                            {
+                                "type": "rpc_response",
+                                "req_id": msg["req_id"],
+                                "ok": True,
+                                "data": {"cpu_cores": 4},
+                            }
+                        )
+
+            threading.Thread(target=responder, daemon=True).start()
+
+            r = client.post(
+                "/mcp",
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "get_host_health", "arguments": {"host_id": "pc-consent-01"}},
+                },
+                headers=mcp_headers,
+            )
+            body = r.json()
+            assert "HOST_UNAUTHORIZED" in body["result"]["content"][0]["text"]
+            assert not received, "the hub must not forward an RPC without a consent session"
+
+            hosts = client.get("/api/hosts", headers={"X-API-Key": STRONG_ADMIN_KEY}).json()
+            entry = next(h for h in hosts["hosts"] if h["host_id"] == "pc-consent-01")
+            assert entry["authorized"] is False
+
+            stop.set()
+
+
+def test_managed_mode_authorizes_on_install(tmp_path: Path):
+    """Managed mode authorizes a host on registration with no session at all."""
+    app = make_test_app(tmp_path, dev_mode=False, authorization_mode="managed")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/agent", headers=ws_headers("pc-managed-01")) as ws:
+            ws.send_json(
+                {
+                    "type": "register",
+                    "host_id": "pc-managed-01",
+                    "hostname": "MANAGED-PC",
+                    "dept": "QA",
+                    "os": "Windows 10",
+                    "agent_version": "2.0.0",
+                }
+            )
+            ack = ws.receive_json()
+            assert ack["ok"] is True
+            assert ack.get("auth_mode") == "managed"
+
+            hosts = client.get("/api/hosts", headers={"X-API-Key": STRONG_ADMIN_KEY}).json()
+            entry = next(h for h in hosts["hosts"] if h["host_id"] == "pc-managed-01")
+            assert entry["authorized"] is True
