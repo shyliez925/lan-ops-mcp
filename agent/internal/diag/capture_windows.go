@@ -11,12 +11,15 @@ import (
 )
 
 const (
-	smCXScreen   = 0
-	smCYScreen   = 1
-	srcCopy      = 0x00CC0020
-	captureBlt   = 0x40000000
-	biRGB        = 0
-	dibRGBColors = 0
+	smCXScreen        = 0
+	smCYScreen        = 1
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
+	smCXVirtualScreen = 78
+	smCYVirtualScreen = 79
+	srcCopy           = 0x00CC0020
+	captureBlt        = 0x40000000
+	biRGB             = 0
 )
 
 type winRect struct {
@@ -81,11 +84,9 @@ func (i *Inspector) CaptureScreen(p CaptureScreenParams) (*CaptureScreenResult, 
 
 	procCreateCompatibleDC := gdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC := gdi32.NewProc("DeleteDC")
-	procCreateCompatibleBitmap := gdi32.NewProc("CreateCompatibleBitmap")
 	procSelectObject := gdi32.NewProc("SelectObject")
 	procDeleteObject := gdi32.NewProc("DeleteObject")
 	procBitBlt := gdi32.NewProc("BitBlt")
-	procGetDIBits := gdi32.NewProc("GetDIBits")
 
 	fgHwnd, _, _ := procGetForegroundWindow.Call()
 	title := ""
@@ -99,10 +100,21 @@ func (i *Inspector) CaptureScreen(p CaptureScreenParams) (*CaptureScreenResult, 
 
 	var srcX, srcY, width, height int32
 	if mode == "full_screen" {
-		cx, _, _ := procGetSystemMetrics.Call(uintptr(smCXScreen))
-		cy, _, _ := procGetSystemMetrics.Call(uintptr(smCYScreen))
-		width = int32(cx)
-		height = int32(cy)
+		// Use the VIRTUAL screen rect so secondary monitors (and negative coordinates
+		// left/above the primary) are included; SM_CXSCREEN only covers the primary.
+		vx, _, _ := procGetSystemMetrics.Call(uintptr(smXVirtualScreen))
+		vy, _, _ := procGetSystemMetrics.Call(uintptr(smYVirtualScreen))
+		cx, _, _ := procGetSystemMetrics.Call(uintptr(smCXVirtualScreen))
+		cy, _, _ := procGetSystemMetrics.Call(uintptr(smCYVirtualScreen))
+		srcX, srcY = int32(vx), int32(vy)
+		width, height = int32(cx), int32(cy)
+		if width <= 0 || height <= 0 {
+			// Fall back to the primary monitor when the virtual metrics are unavailable.
+			cx, _, _ = procGetSystemMetrics.Call(uintptr(smCXScreen))
+			cy, _, _ = procGetSystemMetrics.Call(uintptr(smCYScreen))
+			srcX, srcY = 0, 0
+			width, height = int32(cx), int32(cy)
+		}
 		if width <= 0 || height <= 0 {
 			deskHwnd, _, _ := procGetDesktopWindow.Call()
 			var wr winRect
@@ -162,9 +174,32 @@ func (i *Inspector) CaptureScreen(p CaptureScreenParams) (*CaptureScreenResult, 
 	}
 	defer procDeleteDC.Call(hdcMem)
 
-	hBitmap, _, _ := procCreateCompatibleBitmap.Call(hdcScreen, uintptr(width), uintptr(height))
-	if hBitmap == 0 {
-		return nil, errors.New("capture_screen_failed: CreateCompatibleBitmap failed")
+	// Use CreateDIBSection instead of CreateCompatibleBitmap + GetDIBits.
+	// GetDIBits fails silently (returns 0 with errno "success") on real desktops for the
+	// compatible-bitmap path — verified empirically on Win10 22H2. A DIB section hands back
+	// a directly readable pointer to the bitmap bits, so no readback call is involved at all.
+	var bi bitmapInfo
+	bi.BmiHeader = bitmapInfoHeader{
+		BiSize:        uint32(unsafe.Sizeof(bi.BmiHeader)),
+		BiWidth:       width,
+		BiHeight:      -height, // top-down DIB: row 0 is the top of the screen
+		BiPlanes:      1,
+		BiBitCount:    32,
+		BiCompression: biRGB,
+	}
+
+	procCreateDIBSection := gdi32.NewProc("CreateDIBSection")
+	var bitsPtr uintptr
+	hBitmap, _, _ := procCreateDIBSection.Call(
+		hdcScreen,
+		uintptr(unsafe.Pointer(&bi)),
+		0, // DIB_RGB_COLORS
+		uintptr(unsafe.Pointer(&bitsPtr)),
+		0,
+		0,
+	)
+	if hBitmap == 0 || bitsPtr == 0 {
+		return nil, errors.New("capture_screen_failed: CreateDIBSection failed")
 	}
 	defer procDeleteObject.Call(hBitmap)
 
@@ -172,7 +207,6 @@ func (i *Inspector) CaptureScreen(p CaptureScreenParams) (*CaptureScreenResult, 
 	if oldObj == 0 {
 		return nil, errors.New("capture_screen_failed: SelectObject failed")
 	}
-	defer procSelectObject.Call(hdcMem, oldObj)
 
 	ret, _, _ := procBitBlt.Call(
 		hdcMem,
@@ -182,42 +216,16 @@ func (i *Inspector) CaptureScreen(p CaptureScreenParams) (*CaptureScreenResult, 
 		uintptr(srcX), uintptr(srcY),
 		uintptr(srcCopy|captureBlt),
 	)
+	// Restore the previous object BEFORE touching the DIB bits: the documentation for
+	// GDI bitmap access requires the bitmap not to be selected into any DC.
+	_, _, _ = procSelectObject.Call(hdcMem, oldObj)
 	if ret == 0 {
 		return nil, errors.New("capture_screen_failed: BitBlt failed")
 	}
 
-	var bi bitmapInfo
-	bi.BmiHeader = bitmapInfoHeader{
-		BiSize:        uint32(unsafe.Sizeof(bi.BmiHeader)),
-		BiWidth:       width,
-		BiHeight:      -height, // top-down DIB
-		BiPlanes:      1,
-		BiBitCount:    32,
-		BiCompression: biRGB,
-	}
-
-	pixelBytes := make([]byte, int(width)*int(height)*4)
-	lines, _, _ := procGetDIBits.Call(
-		hdcMem,
-		hBitmap,
-		0,
-		uintptr(height),
-		uintptr(unsafe.Pointer(&pixelBytes[0])),
-		uintptr(unsafe.Pointer(&bi)),
-		uintptr(dibRGBColors),
-	)
-	if lines == 0 {
-		return nil, errors.New("capture_screen_failed: GetDIBits failed")
-	}
-
+	// Copy the DIB bits into the RGBA image, converting BGRA → RGBA with opaque alpha.
 	rgba := image.NewRGBA(image.Rect(0, 0, int(width), int(height)))
-	for off := 0; off < len(pixelBytes); off += 4 {
-		// Windows DIB 32-bit is BGRA; convert to RGBA with opaque alpha.
-		rgba.Pix[off+0] = pixelBytes[off+2] // R
-		rgba.Pix[off+1] = pixelBytes[off+1] // G
-		rgba.Pix[off+2] = pixelBytes[off+0] // B
-		rgba.Pix[off+3] = 255               // A
-	}
+	copyDIBToRGBA(rgba, bitsPtr, int(width)*int(height))
 
 	scaled := resizeRGBA(rgba, maxWidth)
 	b64, err := encodeJPEGToBase64(scaled, quality)
@@ -233,4 +241,22 @@ func (i *Inspector) CaptureScreen(p CaptureScreenParams) (*CaptureScreenResult, 
 		RedactedWindow: false,
 		ImageBase64:    b64,
 	}, nil
+}
+
+// copyDIBToRGBA copies a 32-bit top-down DIB section's BGRA pixels into an RGBA image.
+// The DIB pointer originates from CreateDIBSection and stays valid until the bitmap is
+// deleted by the caller's deferred DeleteObject, so the conversion is safe here.
+//
+//go:nocheckptr
+func copyDIBToRGBA(dst *image.RGBA, bitsPtr uintptr, totalPixels int) {
+	const pixelSize = 4
+	base := unsafe.Pointer(bitsPtr)
+	for i := 0; i < totalPixels; i++ {
+		dstOff := i * pixelSize
+		srcOff := uintptr(dstOff)
+		dst.Pix[dstOff+0] = *(*byte)(unsafe.Add(base, srcOff+2)) // R
+		dst.Pix[dstOff+1] = *(*byte)(unsafe.Add(base, srcOff+1)) // G
+		dst.Pix[dstOff+2] = *(*byte)(unsafe.Add(base, srcOff+0)) // B
+		dst.Pix[dstOff+3] = 255                                  // A
+	}
 }

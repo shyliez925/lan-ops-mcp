@@ -3,12 +3,26 @@ package diag
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"strings"
 )
+
+// errLocalCaptureConfirmationRequired is returned when the employee has not pressed the
+// local "确认单次窗口截屏" button for this capture (local-consent mode only).
+var errLocalCaptureConfirmationRequired = errors.New(
+	"secondary_confirmation_required: employee must confirm the screen capture on the local page")
+
+// consumeLocalOCRConfirmation atomically consumes the one-time local capture confirmation.
+func (i *Inspector) consumeLocalOCRConfirmation() error {
+	if i.sessions == nil || !i.sessions.ConsumeOCRConfirmation() {
+		return errLocalCaptureConfirmationRequired
+	}
+	return nil
+}
 
 const (
 	DefaultCaptureMode     = "active_window"

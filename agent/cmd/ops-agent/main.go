@@ -96,6 +96,8 @@ func main() {
 			logger.Fatalf("failed to initialize Hub Ed25519 capability verifier: %v", err)
 		}
 		client.SetCapabilityVerifier(verifier)
+		// Managed mode: no local consent window and no per-capture OCR confirmation.
+		sessions.SetManagedMode(true)
 		logger.Printf("managed-on-install mode enabled: verifying Hub Ed25519 capability tokens for host_id=%s (no local popup authorization required)", cfg.HostID)
 	} else {
 		// Legacy local employee authorization mode (only when hub_ed25519_public_key is not configured).

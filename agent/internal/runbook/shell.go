@@ -15,10 +15,20 @@ const (
 )
 
 // ExecShellParams defines input for L2 Hub-approved shell execution (`runbook.exec_shell`).
+// The hub sends `timeout_sec`; `timeout_seconds` is accepted for backward compatibility.
 type ExecShellParams struct {
-	Shell          string `json:"shell,omitempty"`           // "cmd" | "powershell" | "sh"
+	Shell          string `json:"shell,omitempty"` // "cmd" | "powershell" | "sh"
 	Command        string `json:"command"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"` // default 30, max 120
+	TimeoutSec     int    `json:"timeout_sec,omitempty"`     // default 30, max 120
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"` // legacy alias for TimeoutSec
+}
+
+// effectiveTimeoutSec resolves the hub-supplied timeout across both field spellings.
+func (p ExecShellParams) effectiveTimeoutSec() int {
+	if p.TimeoutSec > 0 {
+		return p.TimeoutSec
+	}
+	return p.TimeoutSeconds
 }
 
 // ExecShell runs an IT-approved L2 shell command after enforcing the absolute L3 redline.
@@ -34,8 +44,8 @@ func (e *Executor) ExecShell(p ExecShellParams) (*diag.ShellExecResult, error) {
 	}
 
 	timeout := DefaultApprovedShellTimeout
-	if p.TimeoutSeconds > 0 {
-		timeout = time.Duration(p.TimeoutSeconds) * time.Second
+	if secs := p.effectiveTimeoutSec(); secs > 0 {
+		timeout = time.Duration(secs) * time.Second
 	}
 	if timeout > MaxApprovedShellTimeout {
 		timeout = MaxApprovedShellTimeout

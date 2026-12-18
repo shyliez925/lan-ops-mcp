@@ -10,16 +10,16 @@ import (
 )
 
 const (
-	th32csSnapProcess    = 0x00000002
-	scManagerConnect     = 0x0001
-	serviceQueryStatus   = 0x0004
-	serviceStopped       = 1
-	serviceStartPending  = 2
-	serviceStopPending   = 3
-	serviceRunning       = 4
-	serviceContinuePend  = 5
-	servicePausePending  = 6
-	servicePaused        = 7
+	th32csSnapProcess   = 0x00000002
+	scManagerConnect    = 0x0001
+	serviceQueryStatus  = 0x0004
+	serviceStopped      = 1
+	serviceStartPending = 2
+	serviceStopPending  = 3
+	serviceRunning      = 4
+	serviceContinuePend = 5
+	servicePausePending = 6
+	servicePaused       = 7
 )
 
 type processEntry32W struct {

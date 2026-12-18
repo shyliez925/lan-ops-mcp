@@ -12,12 +12,12 @@ import (
 )
 
 const (
-	scManagerConnect     = 0x0001
-	serviceStop          = 0x0020
-	serviceStart         = 0x0010
-	serviceQueryStatus   = 0x0004
-	serviceControlStop   = 0x00000001
-	serviceStateStopped  = 1
+	scManagerConnect    = 0x0001
+	serviceStop         = 0x0020
+	serviceStart        = 0x0010
+	serviceQueryStatus  = 0x0004
+	serviceControlStop  = 0x00000001
+	serviceStateStopped = 1
 )
 
 type winServiceStatus struct {

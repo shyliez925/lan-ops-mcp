@@ -279,10 +279,14 @@ func (e *Executor) ClearClientCache(p ClearClientCacheParams) (*ClearClientCache
 }
 
 // CollectDiagBundleParams defines input for collect_diag_bundle.
+// The hub sends {scope, max_age_hours}; the legacy fields remain accepted so older
+// hubs and direct RPC callers keep working.
 type CollectDiagBundleParams struct {
-	TicketID string   `json:"ticket_id,omitempty"`
-	AppIDs   []string `json:"app_ids,omitempty"`
-	LogLines int      `json:"log_lines,omitempty"`
+	Scope       string   `json:"scope,omitempty"`         // "basic" | "network" | "logs" | "full"
+	MaxAgeHours int      `json:"max_age_hours,omitempty"` // 1..168: how far back logs may reach
+	TicketID    string   `json:"ticket_id,omitempty"`
+	AppIDs      []string `json:"app_ids,omitempty"`
+	LogLines    int      `json:"log_lines,omitempty"`
 }
 
 // CollectDiagBundleResult defines output for collect_diag_bundle.

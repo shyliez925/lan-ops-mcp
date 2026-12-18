@@ -22,10 +22,20 @@ const (
 )
 
 // ExecReadonlyShellParams defines input for L1 read-only shell execution (`exec_readonly_shell`).
+// The hub sends `timeout_sec`; `timeout_seconds` is accepted for backward compatibility.
 type ExecReadonlyShellParams struct {
-	Shell          string `json:"shell,omitempty"`           // "cmd" | "powershell" | "sh"
+	Shell          string `json:"shell,omitempty"` // "cmd" | "powershell" | "sh"
 	Command        string `json:"command"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"` // default 15, max 30
+	TimeoutSec     int    `json:"timeout_sec,omitempty"`     // default 15, max 30
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty"` // legacy alias for TimeoutSec
+}
+
+// effectiveTimeoutSec resolves the hub-supplied timeout across both field spellings.
+func (p ExecReadonlyShellParams) effectiveTimeoutSec() int {
+	if p.TimeoutSec > 0 {
+		return p.TimeoutSec
+	}
+	return p.TimeoutSeconds
 }
 
 // ShellExecResult defines output for both L1 (`exec_readonly_shell`) and L2 (`runbook.exec_shell`).
@@ -36,6 +46,8 @@ type ShellExecResult struct {
 	Stdout     string `json:"stdout"`
 	Stderr     string `json:"stderr"`
 	DurationMS int64  `json:"duration_ms"`
+	// Truncated reports that stdout and/or stderr hit MaxShellOutputBytes.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 type redlineRule struct {
@@ -55,11 +67,31 @@ var l3RedlineRules = []redlineRule{
 	// Dynamic code execution / obfuscation / LOLBins
 	{name: "iex", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])iex(?:\s|$|[('"` + "`" + `])`)},
 	{name: "invoke-expression", re: regexp.MustCompile(`(?i)invoke-expression`)},
-	{name: "-encodedcommand", re: regexp.MustCompile(`(?i)(?:^|\s)-encodedcommand(?:\s|$)`)},
-	{name: "-enc", re: regexp.MustCompile(`(?i)(?:^|\s)-enc(?:\s|$)`)},
+	// PowerShell resolves unambiguous parameter prefixes, so -ec / -enco / -enod ... are all
+	// -EncodedCommand. Match every prefix from -e(n)c... upward (minimum "-ec", since "-e"
+	// alone is ambiguous with -ExecutionPolicy).
+	{name: "-encodedcommand", re: regexp.MustCompile(`(?i)(?:^|\s)-(?:ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)(?:\s|:|$)`)},
 	{name: "invoke-webrequest", re: regexp.MustCompile(`(?i)invoke-webrequest`)},
 	{name: "certutil", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])certutil(?:\.exe)?(?:\s|$)`)},
 	{name: "bitsadmin", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])bitsadmin(?:\.exe)?(?:\s|$)`)},
+	// Download / staging LOLBins
+	{name: "mshta", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])mshta(?:\.exe)?(?:\s|$)`)},
+	{name: "rundll32", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])rundll32(?:\.exe)?(?:\s|$)`)},
+	{name: "regsvr32", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])regsvr32(?:\.exe)?(?:\s|$)`)},
+	{name: "wscript/cscript", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])(?:wscript|cscript)(?:\.exe)?(?:\s|$)`)},
+	{name: "curl/wget/tftp/ftp download", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])(?:curl|wget|tftp|ftp)(?:\.exe)?(?:\s|$)`)},
+	{name: "powershell -file/executionpolicy", re: regexp.MustCompile(`(?i)(?:^|\s)-(?:file|executionpolicy|ep|windowstyle)\b`)},
+	// Destructive filesystem / account / service / scheduling commands
+	{name: "del/erase/rd/rmdir", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])(?:del|erase|rd|rmdir)(?:\.exe)?(?:\s|$)`)},
+	{name: "Remove-Item", re: regexp.MustCompile(`(?i)\bremove-item\b`)},
+	{name: "reg add/import", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])reg(?:\.exe)?\s+(?:add|import)(?:\s|$)`)},
+	{name: "net user/localgroup", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])net(?:\.exe)?\s+(?:user|localgroup)(?:\s|$)`)},
+	{name: "sc config/delete/stop", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])sc(?:\.exe)?\s+(?:config|delete|stop|create|failure)(?:\s|$)`)},
+	{name: "schtasks create/delete", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])schtasks(?:\.exe)?\s+/(?:create|delete|change)(?:\s|$)`)},
+	{name: "Set-ExecutionPolicy", re: regexp.MustCompile(`(?i)\bset-executionpolicy\b`)},
+	{name: "Stop-Service/Remove-*", re: regexp.MustCompile(`(?i)\b(?:stop-service|remove-item|remove-service|stop-process|taskkill)\b`)},
+	{name: "shutdown/logoff", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])(?:shutdown|logoff)(?:\.exe)?(?:\s|$)`)},
+	{name: "icacls/takeown", re: regexp.MustCompile(`(?i)(?:^|[\s|;&<>()'"` + "`" + `])(?:icacls|takeown)(?:\.exe)?(?:\s|$)`)},
 	// Sensitive credential / key / browser database paths
 	{name: "SAM", re: regexp.MustCompile(`(?i)(?:^|[\s\\/:."'=-])sam(?:$|[\s\\/:."'])`)},
 	{name: "NTDS", re: regexp.MustCompile(`(?i)(?:^|[\s\\/:."'=-])ntds(?:\.dit)?(?:$|[\s\\/:."'])`)},
@@ -189,6 +221,11 @@ func ValidateReadonlyCommand(shell, command string) (string, error) {
 			return "", fmt.Errorf("readonly_shell_rejected: forbidden operator %q", bad)
 		}
 	}
+	// cmd.exe expands %VAR% AFTER validation, so a validated command can execute
+	// something different from what was checked. Reject env expansion outright.
+	if normShell == "cmd" && strings.ContainsRune(command, '%') {
+		return "", errors.New("readonly_shell_rejected: environment variable expansion (%) is not allowed")
+	}
 
 	segments := strings.Split(command, "|")
 	for _, rawSeg := range segments {
@@ -232,6 +269,12 @@ func ValidateReadonlyCommand(shell, command string) (string, error) {
 					return "", errors.New("readonly_shell_rejected: wmic command must contain 'get'")
 				}
 			}
+			// route is read-only only for print/help; add/delete/change modify the routing table.
+			if head == "route" && len(tokens) >= 2 {
+				if sub := strings.ToLower(tokens[1]); sub == "add" || sub == "delete" || sub == "change" || sub == "-f" || sub == "flush" {
+					return "", fmt.Errorf("readonly_shell_rejected: route subcommand %q is mutating", tokens[1])
+				}
+			}
 		case "powershell":
 			if !l1PowerShellWhitelist[head] {
 				return "", fmt.Errorf("readonly_shell_rejected: cmdlet %q is not in powershell read-only whitelist", tokens[0])
@@ -239,6 +282,26 @@ func ValidateReadonlyCommand(shell, command string) (string, error) {
 		case "sh":
 			if !l1LinuxWhitelist[head] {
 				return "", fmt.Errorf("readonly_shell_rejected: command %q is not in sh read-only whitelist", tokens[0])
+			}
+			// ip is read-only only for show/list forms. `ip <obj> <verb> ...` mutates when the
+			// verb is add/del/set/flush etc., including the `ip link set` and `ip route flush`
+			// shapes where the object is the second token.
+			if head == "ip" && len(tokens) >= 2 {
+				mutating := map[string]bool{
+					"add": true, "del": true, "delete": true, "set": true,
+					"flush": true, "replace": true, "change": true, "down": true, "up": true,
+				}
+				sub := strings.ToLower(tokens[1])
+				if mutating[sub] {
+					return "", fmt.Errorf("readonly_shell_rejected: ip subcommand %q is mutating", tokens[1])
+				}
+				// `ip link set ...`, `ip route add ...`, `ip addr add ...`: the verb is third.
+				if len(tokens) >= 3 {
+					if verb := strings.ToLower(tokens[2]); mutating[verb] {
+						return "", fmt.Errorf(
+							"readonly_shell_rejected: ip %s %s is mutating", sub, tokens[2])
+					}
+				}
 			}
 		}
 	}
@@ -273,6 +336,17 @@ func (b *limitedBuffer) String() string {
 	return b.buf.String()
 }
 
+// decodeConsoleOutput converts legacy-codepage shell output to UTF-8.
+// cmd.exe / powershell.exe on a ZH-CN Windows emit GBK (cp936), not UTF-8, so
+// Chinese diagnostics would otherwise reach the hub/LLM as mojibake.
+func decodeConsoleOutput(b *limitedBuffer) string {
+	raw := b.buf.Bytes()
+	if len(raw) == 0 {
+		return ""
+	}
+	return decodeOEMBytes(raw)
+}
+
 // ExecuteShellCommand runs command in the specified shell with a timeout and 32KB output cap.
 func ExecuteShellCommand(ctx context.Context, shell, command string, timeout time.Duration) (*ShellExecResult, error) {
 	normShell, err := NormalizeShell(shell)
@@ -297,6 +371,7 @@ func ExecuteShellCommand(ctx context.Context, shell, command string, timeout tim
 	default:
 		return nil, fmt.Errorf("unsupported shell: %s", normShell)
 	}
+	configureProcessTree(cmd)
 
 	stdoutBuf := &limitedBuffer{maxBytes: MaxShellOutputBytes}
 	stderrBuf := &limitedBuffer{maxBytes: MaxShellOutputBytes}
@@ -310,6 +385,9 @@ func ExecuteShellCommand(ctx context.Context, shell, command string, timeout tim
 	exitCode := 0
 	if runErr != nil {
 		if cmdCtx.Err() == context.DeadlineExceeded {
+			// Kill the whole tree: the direct child exiting is not enough when it
+			// spawned grandchildren that outlive the timeout window.
+			killProcessTree(cmd)
 			return nil, fmt.Errorf("shell command timed out after %s", timeout)
 		}
 		var exitErr *exec.ExitError
@@ -324,9 +402,10 @@ func ExecuteShellCommand(ctx context.Context, shell, command string, timeout tim
 		Shell:      normShell,
 		Command:    command,
 		ExitCode:   exitCode,
-		Stdout:     stdoutBuf.String(),
-		Stderr:     stderrBuf.String(),
+		Stdout:     decodeConsoleOutput(stdoutBuf),
+		Stderr:     decodeConsoleOutput(stderrBuf),
 		DurationMS: durationMS,
+		Truncated:  stdoutBuf.truncated || stderrBuf.truncated,
 	}, nil
 }
 
@@ -338,8 +417,8 @@ func (i *Inspector) ExecReadonlyShell(p ExecReadonlyShellParams) (*ShellExecResu
 	}
 
 	timeout := DefaultReadonlyShellTimeout
-	if p.TimeoutSeconds > 0 {
-		timeout = time.Duration(p.TimeoutSeconds) * time.Second
+	if secs := p.effectiveTimeoutSec(); secs > 0 {
+		timeout = time.Duration(secs) * time.Second
 	}
 	if timeout > MaxReadonlyShellTimeout {
 		timeout = MaxReadonlyShellTimeout

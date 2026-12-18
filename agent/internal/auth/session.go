@@ -77,8 +77,25 @@ type SessionManager struct {
 	user          string
 	ocrConfirmed  bool
 	csrfToken     string
+	managedMode   bool
 	onChange      func(UpdateEvent)
 	onDiagRequest DiagRequestFunc
+}
+
+// SetManagedMode marks the agent as running in install-as-managed mode (Ed25519
+// capability tokens). In that mode the local consent window and the per-capture OCR
+// confirmation do not gate anything, so callers can skip those checks.
+func (m *SessionManager) SetManagedMode(managed bool) {
+	m.mu.Lock()
+	m.managedMode = managed
+	m.mu.Unlock()
+}
+
+// StandingAuthorized reports whether the agent operates without a local consent gate.
+func (m *SessionManager) StandingAuthorized() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.managedMode
 }
 
 // NewSessionManager creates a new SessionManager with the given default TTL.
@@ -557,31 +574,44 @@ button{padding:10px 16px;margin:6px 4px 6px 0;cursor:pointer;border-radius:6px;f
 pre{background:#f3f4f6;padding:12px;overflow:auto;border-radius:6px}
 `
 
+// ES5 + XMLHttpRequest only. Corporate Windows fleets are often stuck on IE10/11 or
+// pre-52 Firefox, where `const`/`async`/`await`/`fetch` are hard syntax errors that kill
+// the whole script and silently disable every button on this page (issue #26).
 const localControlJS = `(function(){
-  const meta = document.querySelector('meta[name="csrf-token"]');
-  const csrfToken = meta ? meta.getAttribute('content') : '';
-  async function refresh(){
-    const r = await fetch('/api/status');
-    document.getElementById('out').textContent = JSON.stringify(await r.json(), null, 2);
+  var meta = document.querySelector('meta[name="csrf-token"]');
+  var csrfToken = meta ? meta.getAttribute('content') : '';
+  function xhr(method, url, body, cb){
+    var x = new XMLHttpRequest();
+    x.open(method, url, true);
+    if (body !== null) {
+      x.setRequestHeader('Content-Type', 'application/json');
+    }
+    x.setRequestHeader('X-CSRF-Token', csrfToken);
+    x.onreadystatechange = function(){
+      if (x.readyState !== 4) { return; }
+      var parsed = null;
+      try { parsed = x.responseText ? JSON.parse(x.responseText) : null; } catch (e) {}
+      cb(x.status, parsed, x.responseText);
+    };
+    x.send(body === null ? null : body);
   }
-  async function act(p){
-    await fetch(p, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-CSRF-Token': csrfToken
-      },
-      body: '{}'
+  function refresh(){
+    xhr('GET', '/api/status', null, function(status, data, text){
+      var out = text || '';
+      try { out = JSON.stringify(data, null, 2); } catch (e) {}
+      document.getElementById('out').textContent = out;
     });
-    await refresh();
   }
-  async function submitDiag(){
-    const btn = document.getElementById('btn-diag');
-    const symptomEl = document.getElementById('diag-symptom');
-    const reporterEl = document.getElementById('diag-reporter');
-    const resEl = document.getElementById('diag-result');
-    const symptom = (symptomEl.value || '').trim();
-    const reporter = (reporterEl.value || '').trim();
+  function act(p){
+    xhr('POST', p, '{}', function(){ refresh(); });
+  }
+  function submitDiag(){
+    var btn = document.getElementById('btn-diag');
+    var symptomEl = document.getElementById('diag-symptom');
+    var reporterEl = document.getElementById('diag-reporter');
+    var resEl = document.getElementById('diag-result');
+    var symptom = (symptomEl.value || '').replace(/^\s+|\s+$/g, '');
+    var reporter = (reporterEl.value || '').replace(/^\s+|\s+$/g, '');
     if (!symptom) {
       resEl.className = 'diag-result err';
       resEl.textContent = '请先输入简短故障描述（例如：ERP 点击保存无响应）。';
@@ -590,29 +620,18 @@ const localControlJS = `(function(){
     btn.disabled = true;
     resEl.className = 'diag-result';
     resEl.textContent = '正在提交自托管 AI 诊断，请稍候...';
-    try {
-      const resp = await fetch('/api/diag/request', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-CSRF-Token': csrfToken
-        },
-        body: JSON.stringify({ symptom: symptom, reporter: reporter })
-      });
-      const data = await resp.json();
-      if (resp.ok && data.ok) {
-        resEl.className = 'diag-result ok';
-        resEl.textContent = data.message || ('已提交自托管 AI 诊断，工单号 ' + (data.ticket_id || ''));
-      } else {
-        resEl.className = 'diag-result err';
-        resEl.textContent = '提交失败：' + (data.error || ('HTTP ' + resp.status));
-      }
-    } catch (e) {
-      resEl.className = 'diag-result err';
-      resEl.textContent = '请求异常：' + e.message;
-    } finally {
-      btn.disabled = false;
-    }
+    xhr('POST', '/api/diag/request',
+        JSON.stringify({ symptom: symptom, reporter: reporter }),
+        function(status, data){
+          if (status >= 200 && status < 300 && data && data.ok) {
+            resEl.className = 'diag-result ok';
+            resEl.textContent = data.message || ('已提交自托管 AI 诊断，工单号 ' + (data.ticket_id || ''));
+          } else {
+            resEl.className = 'diag-result err';
+            resEl.textContent = '提交失败：' + ((data && data.error) || ('HTTP ' + status));
+          }
+          btn.disabled = false;
+        });
   }
   document.getElementById('btn-diag').addEventListener('click', submitDiag);
   document.getElementById('btn-grant').addEventListener('click', function(){ act('/api/grant'); });

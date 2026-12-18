@@ -80,6 +80,14 @@ func (i *Inspector) Dispatch(method string, rawParams json.RawMessage) (interfac
 		if err := unmarshalParams(rawParams, &p); err != nil {
 			return nil, err
 		}
+		// Screen capture discloses whatever is on the employee's display. In local-consent
+		// mode the employee must first press "确认单次窗口截屏" on the local page; in managed
+		// (standing-authorization) mode there is no such gate.
+		if i.sessions != nil && !i.sessions.StandingAuthorized() {
+			if err := i.consumeLocalOCRConfirmation(); err != nil {
+				return nil, err
+			}
+		}
 		return i.CaptureScreen(p)
 	case "exec_readonly_shell":
 		var p ExecReadonlyShellParams
