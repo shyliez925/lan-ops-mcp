@@ -1,6 +1,7 @@
 package diag
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -22,7 +23,7 @@ func TestGetHostHealth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetHostHealth failed: %v", err)
 	}
-	if res.HostID != "test-node-01" || res.CPUCores <= 0 || res.OS == "" {
+	if res.HostID != "test-node-01" || res.CPUCores <= 0 || res.OS == "" || len(res.Disks) == 0 {
 		t.Fatalf("unexpected health result: %+v", res)
 	}
 }
@@ -143,21 +144,36 @@ func TestTailAppLogsWhitelistAndPathTraversal(t *testing.T) {
 	}
 }
 
-func TestReadAppConfigRedactionAndWhitelist(t *testing.T) {
+func TestReadAppConfigRedactionMultilineYAMLAndPEM(t *testing.T) {
 	tmp := t.TempDir()
-	cfgFile := filepath.Join(tmp, "client.ini")
+	cfgFile := filepath.Join(tmp, "client.yaml")
 	content := strings.Join([]string{
-		"server=10.10.1.50",
-		"db_password=SuperSecretValue123",
-		"api_secret=my-hidden-secret",
-		"timeout=30",
+		"server: 10.10.1.50",
+		"db:",
+		"  password: |",
+		"    multiline-secret-part-1",
+		"    multiline-secret-part-2",
+		"  host: 10.10.1.51",
+		"auth:",
+		"  credential:",
+		"    user: hidden-admin",
+		"    key: hidden-cred-val",
+		"  timeout: 30",
+		"db_密码: zh-secret-pwd",
+		"api_密钥: zh-secret-key",
+		"tls_cert: |",
+		"-----BEGIN RSA PRIVATE KEY-----",
+		"MIIEowIBAAKCAQEAtokenBodySecretData",
+		"SECONDLINEOFPEMSECRET",
+		"-----END RSA PRIVATE KEY-----",
+		"mode: production",
 	}, "\n")
 	if err := os.WriteFile(cfgFile, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	cfg := config.Default()
-	cfg.ConfigPaths["erp_ini"] = cfgFile
+	cfg.ConfigPaths["erp_yaml"] = cfgFile
 	ins := NewInspector(cfg, nil)
 
 	// Unwhitelisted key blocked
@@ -165,22 +181,35 @@ func TestReadAppConfigRedactionAndWhitelist(t *testing.T) {
 		t.Fatal("expected unwhitelisted config_key to be rejected")
 	}
 
-	res, err := ins.ReadAppConfig(ReadAppConfigParams{ConfigKey: "erp_ini"})
+	res, err := ins.ReadAppConfig(ReadAppConfigParams{ConfigKey: "erp_yaml"})
 	if err != nil {
 		t.Fatalf("ReadAppConfig failed: %v", err)
 	}
-	if res.RedactedLines != 2 {
-		t.Fatalf("expected 2 redacted lines, got %d", res.RedactedLines)
+	for _, secret := range []string{
+		"multiline-secret-part-1",
+		"multiline-secret-part-2",
+		"hidden-admin",
+		"hidden-cred-val",
+		"zh-secret-pwd",
+		"zh-secret-key",
+		"MIIEowIBAAKCAQEAtokenBodySecretData",
+		"SECONDLINEOFPEMSECRET",
+	} {
+		if strings.Contains(res.Content, secret) {
+			t.Fatalf("sensitive value %q leaked in output:\n%s", secret, res.Content)
+		}
 	}
-	if strings.Contains(res.Content, "SuperSecretValue123") || strings.Contains(res.Content, "my-hidden-secret") {
-		t.Fatalf("sensitive values leaked in output: %s", res.Content)
+	if !strings.Contains(res.Content, "[REDACTED_PEM_BLOCK]") {
+		t.Fatalf("expected [REDACTED_PEM_BLOCK] in output:\n%s", res.Content)
 	}
-	if !strings.Contains(res.Content, "server=10.10.1.50") || !strings.Contains(res.Content, "timeout=30") {
-		t.Fatalf("non-sensitive lines missing: %s", res.Content)
+	for _, safe := range []string{"server: 10.10.1.50", "host: 10.10.1.51", "timeout: 30", "mode: production"} {
+		if !strings.Contains(res.Content, safe) {
+			t.Fatalf("non-sensitive line %q missing from output:\n%s", safe, res.Content)
+		}
 	}
 }
 
-func TestQueryWindowsEventsAndOCRConfirmation(t *testing.T) {
+func TestQueryWindowsEventsAndOCRLocalOnlyConfirmation(t *testing.T) {
 	sessions := auth.NewSessionManager(15*time.Minute, nil)
 	ins := NewInspector(config.Default(), sessions)
 
@@ -192,14 +221,14 @@ func TestQueryWindowsEventsAndOCRConfirmation(t *testing.T) {
 		t.Fatalf("unexpected events result: %+v", evRes)
 	}
 
-	// OCR without secondary confirmation must fail
-	if _, err := ins.CaptureErrorWindowOCR(CaptureOCRParams{UserConfirmed: false}); err == nil {
-		t.Fatal("expected OCR capture without secondary confirmation to fail")
+	// Attempting to bypass via RPC user_confirmed=true MUST fail
+	if _, err := ins.Dispatch("capture_error_window_ocr", json.RawMessage(`{"user_confirmed":true}`)); err == nil {
+		t.Fatal("expected RPC user_confirmed=true bypass to be rejected")
 	}
 
 	// OCR with local confirmation succeeds once
 	sessions.SetOCRConfirmed(true)
-	ocrRes, err := ins.CaptureErrorWindowOCR(CaptureOCRParams{UserConfirmed: false})
+	ocrRes, err := ins.CaptureErrorWindowOCR(CaptureOCRParams{})
 	if err != nil {
 		t.Fatalf("expected OCR capture with local confirmation to succeed, got: %v", err)
 	}
@@ -207,7 +236,7 @@ func TestQueryWindowsEventsAndOCRConfirmation(t *testing.T) {
 		t.Fatalf("expected confirmed=true, got %+v", ocrRes)
 	}
 	// One-time flag should be consumed
-	if _, err := ins.CaptureErrorWindowOCR(CaptureOCRParams{UserConfirmed: false}); err == nil {
+	if _, err := ins.CaptureErrorWindowOCR(CaptureOCRParams{}); err == nil {
 		t.Fatal("expected one-time OCR confirmation to be consumed")
 	}
 }

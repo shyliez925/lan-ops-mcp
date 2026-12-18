@@ -3,15 +3,22 @@
 # 对应加载模块: agent/internal/config/config.go (零依赖 YAML/JSON 解析器)
 #
 # 安全说明：
-#   端侧 Agent 严格遵循“默认拒绝、显式白名单”原则。
-#   未登记在 log_paths / config_paths / allowed_services / allowed_cache_dirs 中的
-#   任何路径或系统服务均会被端侧直接拒绝，不提供任意 Shell 执行能力。
+#   1. 端侧 Agent 严格遵循“默认拒绝、显式白名单”原则。
+#      未登记在 log_paths / config_paths / allowed_services / allowed_cache_dirs 中的
+#      任何路径或系统服务均会被端侧直接拒绝，不提供任意 Shell 执行能力。
+#   2. 生产环境强制使用 wss:// 加密传输并启用 mTLS 双向认证，严禁使用明文 ws://
+#      或将 tls.insecure_skip_verify 设为 true。
 # ==============================================================================
 
-# 中心网关 WebSocket 接入地址（生产环境必须使用 wss://）
+# 中心网关 WebSocket 接入地址
+# 【强制要求】生产环境必须使用 wss://（TLS/mTLS 加密通道），拒绝明文 ws:// 传输凭据与诊断数据
 hub_url: "wss://ops-hub.corp.local:8443/ws/agent"
 
-# mTLS 客户端证书配置（CN 必须与 host_id 一致）
+# 端侧主机独立接入令牌（与 Hub 侧 hub.yaml 中 agent_tokens.<host_id> 一致，配合 mTLS 双重鉴权）
+# 建议使用 `openssl rand -hex 32` 为每台主机生成独立令牌，并确保配置文件仅 SYSTEM/Administrators 可读
+agent_token: "replace-with-unique-64hex-agent-token-for-pc-mes-001"
+
+# mTLS 客户端证书配置（CN 必须与 host_id 一致，且严禁开启 insecure_skip_verify）
 tls:
   ca_cert: "C:/ProgramData/LanOpsAgent/certs/ca.crt"
   client_cert: "C:/ProgramData/LanOpsAgent/certs/agent.crt"

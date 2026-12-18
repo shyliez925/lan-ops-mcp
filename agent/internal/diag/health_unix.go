@@ -54,6 +54,10 @@ func readMemoryInfo() MemoryInfo {
 	}
 }
 
+func readDisksInfo() []DiskInfo {
+	return []DiskInfo{readDiskInfo()}
+}
+
 func readDiskInfo() DiskInfo {
 	var st syscall.Statfs_t
 	if err := syscall.Statfs("/", &st); err != nil {

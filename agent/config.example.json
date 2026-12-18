@@ -1,10 +1,12 @@
 {
   "hub_url": "wss://ops-hub.internal.lan:8443/ws/agent",
+  "agent_token": "replace-with-strong-agent-token",
   "tls": {
     "ca_cert": "certs/ca.crt",
     "client_cert": "certs/agent.crt",
     "client_key": "certs/agent.key",
-    "insecure_skip_verify": false
+    "insecure_skip_verify": false,
+    "allow_insecure_skip_verify_ack": false
   },
   "host_id": "win-wks-001",
   "dept": "finance",

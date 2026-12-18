@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"lan-ops-mcp/agent/internal/config"
@@ -91,6 +92,75 @@ func TestNetworkRepairWhitelist(t *testing.T) {
 	}
 	if mock.remapped != `Z:->\\fileserver\share` {
 		t.Fatalf("unexpected remap detail: %q", mock.remapped)
+	}
+}
+
+func TestUnixPlatformOpsReturnExplicitErrorsWhenMissingDeps(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix-specific test")
+	}
+	t.Setenv("PATH", "")
+	ops := defaultPlatformOps()
+
+	if _, err := ops.RestartService("Spooler"); err == nil {
+		t.Fatal("expected RestartService to return error when systemctl is missing")
+	}
+	if _, err := ops.FlushDNS(); err == nil {
+		t.Fatal("expected FlushDNS to return error when resolvectl is missing")
+	}
+	if _, err := ops.ResetProxy(); err == nil {
+		t.Fatal("expected ResetProxy to return explicit error on unix")
+	}
+	if _, err := ops.RemapShare("Z:", `\\fileserver\share`); err == nil {
+		t.Fatal("expected RemapShare to return explicit error on unix")
+	}
+}
+
+func TestDangerousRootPathProtection(t *testing.T) {
+	dangerous := []string{
+		"/",
+		`\`,
+		"C:\\",
+		"C:",
+		`C:\Windows`,
+		`C:\Windows\System32`,
+		`C:\Windows\Temp`,
+		`C:\Program Files`,
+		`C:\Program Files (x86)`,
+		`C:\Program Files (x86)\Vendor`,
+		`C:\Users`,
+		`C:\ProgramData`,
+		"/etc",
+		"/etc/nginx",
+		"/opt",
+		"/boot",
+		"/lib",
+		"/lib64",
+		"/usr/local",
+		"/tmp",
+		"/topdir",
+		`D:\topdir`,
+		`\\fileserver`,
+		`\\fileserver\share`,
+		`\\fileserver\share\`,
+	}
+	for _, p := range dangerous {
+		if !isDangerousRootPath(p) {
+			t.Errorf("expected path %q to be classified as dangerous", p)
+		}
+	}
+
+	safe := []string{
+		`C:\ProgramData\CorpERP\cache`,
+		`C:\Users\alice\AppData\Local\CorpERP\cache`,
+		"/var/cache/corperp",
+		"/tmp/test-run/erp_cache",
+		`\\fileserver\share\corperp\cache`,
+	}
+	for _, p := range safe {
+		if isDangerousRootPath(p) {
+			t.Errorf("expected explicit non-system subdir %q to be allowed", p)
+		}
 	}
 }
 

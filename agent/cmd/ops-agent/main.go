@@ -100,7 +100,7 @@ func main() {
 		if err != nil {
 			logger.Fatalf("auto-authorize failed: %v", err)
 		}
-		logger.Printf("[TEST MODE] auto-authorized session_token=%s expires_at=%s", snap.SessionToken, snap.ExpiresAtRFC3339())
+		logger.Printf("[TEST MODE] auto-authorized session_hint=%s expires_at=%s", snap.SessionHint(), snap.ExpiresAtRFC3339())
 	}
 
 	if err := client.Run(ctx); err != nil && err != context.Canceled {

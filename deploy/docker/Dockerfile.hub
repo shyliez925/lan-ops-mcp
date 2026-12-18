@@ -2,6 +2,9 @@
 # Ops-MCP Hub 生产镜像构建文件
 # 构建上下文应为项目根目录 (lan-ops-mcp/)：
 #   docker build -f deploy/docker/Dockerfile.hub -t lan-ops-mcp-hub:latest .
+#
+# 注意：Hub 必须以单 worker（单进程）运行，以保证 SQLite WAL 审计哈希链原子性
+# 与进程内 Agent WebSocket 连接池一致性。
 # ==============================================================================
 
 FROM python:3.11-slim
@@ -19,22 +22,82 @@ ARG PIP_INDEX_URL=""
 ARG PIP_TRUSTED_HOST=""
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates curl && \
+    apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*
 
 # 复制核心代码与静态管理控制台
 COPY hub/ /app/hub/
 COPY console/ /app/console/
 
+# 钉死生产 Python 依赖精确版本（与当前环境兼容，避免供应链漂移）
 RUN set -eux; \
     PIP_OPTS=""; \
     if [ -n "${PIP_INDEX_URL}" ]; then PIP_OPTS="${PIP_OPTS} -i ${PIP_INDEX_URL}"; fi; \
     if [ -n "${PIP_TRUSTED_HOST}" ]; then PIP_OPTS="${PIP_OPTS} --trusted-host ${PIP_TRUSTED_HOST}"; fi; \
-    if [ -f /app/hub/requirements.txt ]; then \
-        pip install ${PIP_OPTS} -r /app/hub/requirements.txt; \
-    else \
-        pip install ${PIP_OPTS} "fastapi>=0.115,<1.0" "uvicorn[standard]>=0.30,<1.0" "pydantic>=2.7,<3.0" "pyyaml>=6.0,<7.0" "websockets>=12.0" "httpx>=0.27"; \
-    fi
+    pip install --no-cache-dir ${PIP_OPTS} \
+        "fastapi==0.139.2" \
+        "uvicorn[standard]==0.35.0" \
+        "pydantic==2.13.5" \
+        "PyYAML==6.0" \
+        "websockets==17.2" \
+        "httpx==0.23.3"
+
+# 内置兼容 TLS / 强制 mTLS 与纯 HTTP 的健康检查脚本
+RUN cat <<'EOF' > /usr/local/bin/hub-healthcheck.py
+#!/usr/bin/env python3
+"""TLS/mTLS-aware healthcheck for Ops-MCP Hub."""
+import os
+import ssl
+import sys
+import urllib.error
+import urllib.request
+
+
+def main() -> int:
+    port = os.environ.get("OPS_HUB_PORT", "8443").strip() or "8443"
+    mtls_raw = os.environ.get("OPS_HUB_MTLS_ENABLED", "false").strip().lower()
+    mtls_enabled = mtls_raw in ("1", "true", "yes", "on")
+    ca_certs = os.environ.get("OPS_HUB_SSL_CA_CERTS", "/etc/lan-ops-mcp/certs/ca.crt")
+
+    if mtls_enabled:
+        url = f"https://127.0.0.1:{port}/api/health"
+        ctx = (
+            ssl.create_default_context(cafile=ca_certs)
+            if os.path.isfile(ca_certs)
+            else ssl._create_unverified_context()
+        )
+        try:
+            with urllib.request.urlopen(url, timeout=4, context=ctx) as resp:
+                return 0 if resp.status == 200 else 1
+        except (urllib.error.URLError, ssl.SSLError) as exc:
+            # 当服务端启用 ssl.CERT_REQUIRED 且容器内仅挂载服务端证书（不含客户端证书）时，
+            # TLS 握手返回 CERTIFICATE_REQUIRED 证明 mTLS 监听已就绪且正在强制校验客户端证书。
+            detail = str(getattr(exc, "reason", exc)).upper()
+            if any(
+                marker in detail
+                for marker in (
+                    "CERTIFICATE_REQUIRED",
+                    "TLSV13_ALERT_CERTIFICATE_REQUIRED",
+                    "HANDSHAKE_FAILURE",
+                )
+            ):
+                return 0
+            return 1
+        except Exception:
+            return 1
+
+    url = f"http://127.0.0.1:{port}/api/health"
+    try:
+        with urllib.request.urlopen(url, timeout=4) as resp:
+            return 0 if resp.status == 200 else 1
+    except Exception:
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+EOF
+RUN chmod 755 /usr/local/bin/hub-healthcheck.py
 
 # 创建非 root 运行用户与持久化目录
 RUN useradd -r -u 10001 -s /usr/sbin/nologin opshub && \
@@ -46,6 +109,6 @@ USER opshub
 EXPOSE 8443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD curl -fsSk https://127.0.0.1:8443/api/health || curl -fsS http://127.0.0.1:8443/api/health || exit 1
+    CMD ["python3", "/usr/local/bin/hub-healthcheck.py"]
 
 CMD ["python3", "-m", "hub.main"]

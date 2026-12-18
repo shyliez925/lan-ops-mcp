@@ -221,6 +221,9 @@ func (e *Executor) ClearClientCache(p ClearClientCacheParams) (*ClearClientCache
 	if !ok || strings.TrimSpace(rawDir) == "" {
 		return nil, fmt.Errorf("cache_key %q is not in allowed_cache_dirs whitelist", key)
 	}
+	if isDangerousRootPath(rawDir) {
+		return nil, fmt.Errorf("refusing to clear unsafe root/system path %q", rawDir)
+	}
 
 	absDir, err := filepath.Abs(rawDir)
 	if err != nil {
@@ -403,20 +406,96 @@ func sanitizeZipName(s string) string {
 	return s
 }
 
+// isDangerousRootPath returns true if p is a filesystem root, drive root, UNC root,
+// system directory, or top-level non-subdirectory path that must never be cleared.
 func isDangerousRootPath(p string) bool {
-	cleaned := filepath.Clean(p)
-	if cleaned == "/" || cleaned == `\` || cleaned == "." {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" || trimmed == "." || trimmed == "/" || trimmed == `\` {
 		return true
 	}
-	if len(cleaned) <= 3 && strings.HasSuffix(cleaned, `:\`) {
+
+	// Detect UNC roots (e.g. \\server, \\server\, \\server\share, \\server\share\)
+	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
+		normUNC := strings.ReplaceAll(trimmed, `\`, "/")
+		parts := splitNonEmpty(normUNC, "/")
+		// A UNC root (\\server or \\server\share) has <= 2 components; require an explicit subdirectory beneath the share.
+		if len(parts) <= 2 {
+			return true
+		}
+		return false
+	}
+
+	// Normalize separators to '/' for consistent cross-platform checking.
+	norm := strings.ReplaceAll(trimmed, `\`, "/")
+	for strings.Contains(norm, "//") {
+		norm = strings.ReplaceAll(norm, "//", "/")
+	}
+	if len(norm) > 1 {
+		norm = strings.TrimRight(norm, "/")
+	}
+	if norm == "" || norm == "." || norm == "/" {
 		return true
 	}
-	lower := strings.ToLower(cleaned)
-	switch lower {
-	case "/etc", "/usr", "/bin", "/sbin", "/var", "/home", "/root", `c:\windows`, `c:\windows\system32`, `c:\program files`:
+
+	lower := strings.ToLower(norm)
+
+	// Windows drive root (e.g. C:, C:\)
+	if len(lower) == 2 && lower[1] == ':' {
 		return true
 	}
+
+	// Exact forbidden system / root directories
+	forbiddenExact := []string{
+		"/etc", "/usr", "/bin", "/sbin", "/var", "/home", "/root",
+		"/opt", "/boot", "/lib", "/lib64", "/proc", "/sys", "/dev", "/run", "/tmp",
+		"c:/windows", "c:/windows/system32", "c:/program files", "c:/program files (x86)",
+		"c:/users", "c:/programdata",
+	}
+	for _, f := range forbiddenExact {
+		if lower == f {
+			return true
+		}
+	}
+
+	// Forbidden system subtrees (never allow clearing any subdirectory under core OS dirs)
+	forbiddenSubtrees := []string{
+		"/etc/", "/usr/", "/bin/", "/sbin/", "/boot/", "/lib/", "/lib64/",
+		"/proc/", "/sys/", "/dev/",
+		"c:/windows/", "c:/program files/", "c:/program files (x86)/",
+	}
+	for _, prefix := range forbiddenSubtrees {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+
+	// Enforce explicit non-system subdirectory (at least 2 path components below root/drive)
+	if len(lower) >= 3 && lower[1] == ':' && lower[2] == '/' {
+		parts := splitNonEmpty(lower[3:], "/")
+		if len(parts) < 2 {
+			return true
+		}
+		return false
+	}
+	if strings.HasPrefix(lower, "/") {
+		parts := splitNonEmpty(lower[1:], "/")
+		if len(parts) < 2 {
+			return true
+		}
+	}
+
 	return false
+}
+
+func splitNonEmpty(s, sep string) []string {
+	raw := strings.Split(s, sep)
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		if item != "" && item != "." {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func dirSize(path string) int64 {

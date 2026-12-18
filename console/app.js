@@ -1,4 +1,8 @@
 import {
+  fetchAuthMe,
+  loginWithApiKey,
+  logoutSession,
+  setUnauthorizedHandler,
   fetchHosts,
   demoAuthorizeHost,
   fetchProposals,
@@ -12,6 +16,12 @@ import {
 } from "./api.js";
 
 const state = {
+  auth: {
+    authenticated: false,
+    name: null,
+    role: null,
+    dev_mode: false,
+  },
   hosts: [],
   proposals: [],
   auditLogs: [],
@@ -130,6 +140,7 @@ function normalizeProposal(raw) {
     params: raw.params ?? raw.arguments ?? raw.parameters ?? {},
     reason: raw.reason || raw.diagnosis || raw.ai_reason || raw.description || "未提供诊断说明",
     status: statusRaw,
+    high_risk: Boolean(raw.high_risk),
     created_at: raw.created_at || raw.timestamp || raw.submitted_at,
     proposer: raw.proposer || raw.model || raw.actor || "AI Copilot",
     receipt: raw.receipt ?? raw.execution_receipt ?? raw.execution_result ?? raw.result ?? null,
@@ -167,6 +178,106 @@ function setHubConnection(connected, message) {
   const text = document.getElementById("hubStatusText");
   dot.className = `status-dot ${connected ? "online" : "offline"}`;
   text.textContent = message || (connected ? "Hub 已连接" : "Hub 连接异常");
+}
+
+/* ---------- 认证状态与登录面板 ---------- */
+
+function setAuthState(payload) {
+  if (payload && payload.authenticated !== false && payload.name) {
+    state.auth = {
+      authenticated: true,
+      name: String(payload.name),
+      role: String(payload.role || "unknown"),
+      dev_mode: payload.dev_mode === true,
+    };
+  } else {
+    state.auth = {
+      authenticated: false,
+      name: null,
+      role: null,
+      dev_mode: Boolean(payload && payload.dev_mode === true),
+    };
+  }
+  renderAuthIdentity();
+}
+
+function renderAuthIdentity() {
+  const nameEl = document.getElementById("authUserName");
+  const roleEl = document.getElementById("authUserRole");
+  const devBadge = document.getElementById("authDevModeBadge");
+  const btnOpenLogin = document.getElementById("btnOpenLogin");
+  const btnLogout = document.getElementById("btnLogout");
+
+  if (state.auth.authenticated) {
+    nameEl.textContent = state.auth.name || "已认证用户";
+    roleEl.textContent = state.auth.role || "unknown";
+    roleEl.className = `badge ${state.auth.role === "it_admin" ? "badge-teal" : "badge-info"}`;
+    devBadge.classList.toggle("hidden", state.auth.dev_mode !== true);
+    btnOpenLogin.classList.add("hidden");
+    btnLogout.classList.remove("hidden");
+  } else {
+    nameEl.textContent = "未登录";
+    roleEl.textContent = "--";
+    roleEl.className = "badge badge-neutral";
+    devBadge.classList.add("hidden");
+    btnOpenLogin.classList.remove("hidden");
+    btnLogout.classList.add("hidden");
+  }
+}
+
+function showAuthModal(errorMessage = "") {
+  const modal = document.getElementById("authModal");
+  const errBanner = document.getElementById("authErrorBanner");
+  const input = document.getElementById("authApiKeyInput");
+
+  if (errorMessage) {
+    errBanner.textContent = errorMessage;
+    errBanner.classList.remove("hidden");
+  } else {
+    errBanner.textContent = "";
+    errBanner.classList.add("hidden");
+  }
+
+  modal.classList.remove("hidden");
+  setTimeout(() => {
+    input.focus();
+  }, 30);
+}
+
+function hideAuthModal() {
+  const modal = document.getElementById("authModal");
+  const errBanner = document.getElementById("authErrorBanner");
+  const input = document.getElementById("authApiKeyInput");
+  modal.classList.add("hidden");
+  errBanner.textContent = "";
+  errBanner.classList.add("hidden");
+  input.value = "";
+}
+
+function handleUnauthorized(err) {
+  setAuthState(null);
+  setHubConnection(false, "未认证 · 请登录");
+  showAuthModal(err?.message || "登录会话已失效或未认证，请输入管理员 API Key 重新登录。");
+}
+
+async function checkAuthStatus() {
+  try {
+    const me = await fetchAuthMe();
+    if (me && me.authenticated !== false && me.name) {
+      setAuthState(me);
+      hideAuthModal();
+      return true;
+    }
+    setAuthState(me);
+    setHubConnection(false, "未认证 · 请登录");
+    showAuthModal("");
+    return false;
+  } catch (err) {
+    setAuthState(null);
+    setHubConnection(false, err.status === 401 ? "未认证 · 请登录" : "Hub 连接异常");
+    showAuthModal(err.status === 401 ? "" : `认证状态检查失败：${err.message}`);
+    return false;
+  }
 }
 
 /* ---------- 渲染模块 ---------- */
@@ -209,6 +320,8 @@ function renderHosts() {
     return;
   }
 
+  const isDevMode = state.auth.dev_mode === true;
+
   tbody.innerHTML = filtered
     .map((h) => {
       const rem = computeRemainingSeconds(h);
@@ -224,6 +337,17 @@ function renderHosts() {
            <span class="countdown-chip ${expiringSoon ? "expiring" : ""}" data-countdown-host="${escapeHtml(h.host_id)}">${formatDuration(rem)}</span>`
         : `<span class="badge badge-warning">未授权 / 已过期</span>`;
 
+      const actionCell = isDevMode
+        ? `<button
+            class="btn btn-primary btn-sm"
+            type="button"
+            data-action="demo-auth"
+            data-host-id="${escapeHtml(h.host_id)}"
+          >
+            模拟员工授权（测试用）
+          </button>`
+        : `<span class="muted-text">由终端员工本地授权</span>`;
+
       return `
         <tr>
           <td>
@@ -234,16 +358,7 @@ function renderHosts() {
           <td>${escapeHtml(h.os)}</td>
           <td>${onlineBadge}</td>
           <td>${authCell}</td>
-          <td>
-            <button
-              class="btn btn-primary btn-sm"
-              type="button"
-              data-action="demo-auth"
-              data-host-id="${escapeHtml(h.host_id)}"
-            >
-              模拟员工授权（测试用）
-            </button>
-          </td>
+          <td>${actionCell}</td>
         </tr>
       `;
     })
@@ -339,6 +454,7 @@ function renderProposals() {
       const meta = getProposalStatusMeta(p.status);
       const paramsPretty = JSON.stringify(p.params, null, 2);
       const isPending = p.status === "pending";
+      const isHighRisk = p.high_risk === true;
 
       let receiptHtml = "";
       if (p.receipt !== null && p.receipt !== undefined && p.receipt !== "") {
@@ -360,9 +476,28 @@ function renderProposals() {
         `;
       }
 
+      const highRiskBadge = isHighRisk
+        ? `<span class="badge badge-danger">高危提案 · 需终端同意</span>`
+        : "";
+
+      const highRiskCheckboxHtml =
+        isPending && isHighRisk
+          ? `
+            <label class="high-risk-confirm" for="user-approved-${escapeHtml(p.id)}">
+              <input
+                type="checkbox"
+                id="user-approved-${escapeHtml(p.id)}"
+                data-user-approved-for="${escapeHtml(p.id)}"
+              />
+              <span>已核验终端用户同意 (<code>user_approved</code>)</span>
+            </label>
+          `
+          : "";
+
       const actionsHtml = isPending
         ? `
           <div class="proposal-actions-bar">
+            ${highRiskCheckboxHtml}
             <input
               type="text"
               class="input-field proposal-comment-input"
@@ -399,6 +534,7 @@ function renderProposals() {
                 <span class="badge ${meta.cls}">${escapeHtml(meta.label)}</span>
                 <span class="proposal-action-id">${escapeHtml(p.action_id)}</span>
                 <span class="badge badge-teal">目标主机: ${escapeHtml(p.host_id)}</span>
+                ${highRiskBadge}
               </div>
               <div class="proposal-meta">
                 提案 ID: <code>${escapeHtml(p.id)}</code> · 提交者: ${escapeHtml(p.proposer)} · 时间: ${escapeHtml(formatTime(p.created_at))}
@@ -464,7 +600,7 @@ function renderAuditLogs() {
 
       return `
         <tr>
-          <td style="white-space:nowrap;">${escapeHtml(formatTime(row.timestamp))}</td>
+          <td class="nowrap-cell">${escapeHtml(formatTime(row.timestamp))}</td>
           <td>${escapeHtml(row.actor)}</td>
           <td><code>${escapeHtml(row.host_id)}</code></td>
           <td><code>${escapeHtml(row.tool_name)}</code></td>
@@ -503,7 +639,8 @@ function renderChainVerification(result) {
 
   const kpiStatus = document.getElementById("kpiChainStatus");
   kpiStatus.textContent = valid ? "✓ 完整可信" : "✕ 校验失败";
-  kpiStatus.style.color = valid ? "var(--success)" : "var(--danger)";
+  kpiStatus.classList.toggle("text-success", valid);
+  kpiStatus.classList.toggle("text-danger", !valid);
   document.getElementById("kpiChainMeta").textContent = valid
     ? `已校验 ${checked} 条 · ${formatTime(Date.now())}`
     : detailMsg;
@@ -641,7 +778,8 @@ async function ensureMcpToolsLoaded() {
     try {
       await mcpInitialize();
       state.mcpInitialized = true;
-    } catch {
+    } catch (err) {
+      if (err.status === 401) throw err;
       // 部分简化版 Hub 可能直接支持 tools/list
     }
   }
@@ -685,6 +823,13 @@ function resolveToolByIntent(text, tools) {
 /* ---------- 数据刷新 ---------- */
 
 async function refreshAll({ silent = false } = {}) {
+  if (!state.auth.authenticated) {
+    if (!silent) {
+      showAuthModal("请先使用管理员 API Key 登录控制台。");
+    }
+    return;
+  }
+
   try {
     const [hostsRaw, proposalsRaw, auditRaw] = await Promise.all([
       fetchHosts(),
@@ -702,6 +847,9 @@ async function refreshAll({ silent = false } = {}) {
     renderProposals();
     renderAuditLogs();
   } catch (err) {
+    if (err.status === 401) {
+      return;
+    }
     setHubConnection(false, "Hub 连接失败");
     if (!silent) {
       showToast(`刷新数据失败: ${err.message}`, "error");
@@ -720,20 +868,89 @@ function switchTab(tabName) {
   document.querySelectorAll(".panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === `panel-${tabName}`);
   });
-  if (tabName === "workbench" && state.mcpTools.length === 0) {
+  if (tabName === "workbench" && state.auth.authenticated && state.mcpTools.length === 0) {
     ensureMcpToolsLoaded().catch(() => {});
   }
 }
 
 function bindEvents() {
+  // 管理员登录表单
+  document.getElementById("authLoginForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = document.getElementById("authApiKeyInput");
+    const submitBtn = document.getElementById("btnAuthSubmit");
+    const errBanner = document.getElementById("authErrorBanner");
+    const apiKey = input.value.trim();
+
+    if (!apiKey) {
+      errBanner.textContent = "请输入有效的 API Key。";
+      errBanner.classList.remove("hidden");
+      return;
+    }
+
+    submitBtn.disabled = true;
+    errBanner.classList.add("hidden");
+    try {
+      const loginResp = await loginWithApiKey(apiKey);
+      input.value = "";
+      // 登录成功后以 /api/auth/me 为权威状态源同步 name / role / dev_mode / csrf_token
+      let me = loginResp;
+      try {
+        me = await fetchAuthMe();
+      } catch {
+        // 若 /api/auth/me 暂不可用则回退使用 loginResp
+      }
+      setAuthState(me);
+      hideAuthModal();
+      showToast(`欢迎回来，${state.auth.name} (${state.auth.role})`, "success");
+      await refreshAll({ silent: false });
+    } catch (err) {
+      errBanner.textContent = `认证失败：${err.message}`;
+      errBanner.classList.remove("hidden");
+      input.select();
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+
+  document.getElementById("btnOpenLogin").addEventListener("click", () => {
+    showAuthModal("");
+  });
+
+  document.getElementById("btnLogout").addEventListener("click", async () => {
+    try {
+      await logoutSession();
+    } catch {
+      // 忽略网络错误，始终清理本地会话视图
+    }
+    setAuthState(null);
+    state.hosts = [];
+    state.proposals = [];
+    state.auditLogs = [];
+    state.mcpTools = [];
+    state.mcpInitialized = false;
+    state.wbHistory = [];
+    updateKpis();
+    renderHosts();
+    renderProposals();
+    renderAuditLogs();
+    setHubConnection(false, "已退出登录");
+    showToast("已安全退出控制台登录", "info");
+    showAuthModal("");
+  });
+
   // 标签切换
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
   // 手动刷新 & 自动刷新开关
-  document.getElementById("manualRefreshBtn").addEventListener("click", () => {
-    refreshAll({ silent: false });
+  document.getElementById("manualRefreshBtn").addEventListener("click", async () => {
+    if (!state.auth.authenticated) {
+      const ok = await checkAuthStatus();
+      if (!ok) return;
+    }
+    await refreshAll({ silent: false });
   });
   document.getElementById("autoRefreshToggle").addEventListener("change", (e) => {
     state.autoRefresh = e.target.checked;
@@ -756,13 +973,25 @@ function bindEvents() {
     if (!btn) return;
     const action = btn.dataset.action;
     const id = btn.dataset.proposalId;
+    const proposal = state.proposals.find((p) => p.id === id);
     const commentInput = document.getElementById(`comment-${id}`);
     const note = commentInput ? commentInput.value.trim() : "";
+
+    let userApproved = false;
+    if (action === "approve-proposal" && proposal?.high_risk === true) {
+      const checkbox = document.getElementById(`user-approved-${id}`);
+      if (!checkbox || !checkbox.checked) {
+        showToast("高危提案须先勾选“已核验终端用户同意 (user_approved)”后再批准执行", "error");
+        if (checkbox) checkbox.focus();
+        return;
+      }
+      userApproved = true;
+    }
 
     btn.disabled = true;
     try {
       if (action === "approve-proposal") {
-        await approveProposal(id, note);
+        await approveProposal(id, note, userApproved);
         showToast(`提案 ${id} 已批准并下发执行`, "success");
       } else if (action === "reject-proposal") {
         await rejectProposal(id, note);
@@ -775,7 +1004,7 @@ function bindEvents() {
     }
   });
 
-  // 主机搜索 & 模拟员工授权
+  // 主机搜索 & 模拟员工授权（仅 dev_mode 允许）
   document.getElementById("hostSearchInput").addEventListener("input", (e) => {
     state.hostQuery = e.target.value;
     renderHosts();
@@ -784,6 +1013,10 @@ function bindEvents() {
   document.getElementById("hostsTableBody").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-action='demo-auth']");
     if (!btn) return;
+    if (state.auth.dev_mode !== true) {
+      showToast("生产模式已禁用模拟员工授权", "error");
+      return;
+    }
     const hostId = btn.dataset.hostId;
     btn.disabled = true;
     try {
@@ -953,13 +1186,18 @@ function bindEvents() {
 /* ---------- 启动初始化 ---------- */
 
 async function bootstrap() {
+  setUnauthorizedHandler(handleUnauthorized);
   bindEvents();
-  await refreshAll({ silent: true });
+
+  const authenticated = await checkAuthStatus();
+  if (authenticated) {
+    await refreshAll({ silent: true });
+  }
 
   // 启动 1 秒倒计时与 5 秒轮询
   state.countdownTimer = setInterval(tickCountdowns, 1000);
   state.refreshTimer = setInterval(() => {
-    if (state.autoRefresh) {
+    if (state.autoRefresh && state.auth.authenticated) {
       refreshAll({ silent: true });
     }
   }, 5000);

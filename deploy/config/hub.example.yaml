@@ -1,17 +1,37 @@
 # ==============================================================================
 # Ops-MCP Hub 生产环境配置模板 (hub.example.yaml)
 # 对应加载模块: hub/config.py (可通过环境变量 OPS_HUB_CONFIG 指定路径)
+#
+# 环境变量覆盖说明（同名环境变量优先级高于本 YAML 文件）：
+#   - OPS_HUB_CONFIG       : 配置文件路径（默认读取该路径 YAML）
+#   - OPS_HUB_HOST         : 覆盖 host 监听地址（例如内网管理网卡 IP 10.10.20.100）
+#   - OPS_HUB_PORT         : 覆盖 port 监听端口（默认 8443）
+#   - OPS_HUB_DEV_MODE     : 覆盖 dev_mode（生产必须为 false）
+#   - OPS_HUB_MTLS_ENABLED : 覆盖 mtls_enabled（生产必须为 true）
+#   - OPS_HUB_SSL_CERTFILE : 覆盖 ssl_certfile 路径
+#   - OPS_HUB_SSL_KEYFILE  : 覆盖 ssl_keyfile 路径
+#   - OPS_HUB_SSL_CA_CERTS : 覆盖 ssl_ca_certs 路径
+#   - OPS_HUB_DB_PATH      : 覆盖 db_path（SQLite 数据库路径）
+#   - OPS_HUB_RPC_TIMEOUT  : 覆盖 rpc_timeout_seconds
+#
+# 部署约束：
+#   - 必须以单进程单 worker（workers=1）运行，确保 SQLite WAL 审计哈希链原子性与
+#     进程内 Agent 连接池状态一致。
 # ==============================================================================
 
-# 监听地址与端口（生产环境建议仅绑定内网管理网卡 IP，例如 10.10.20.100）
-host: "0.0.0.0"
+# 监听地址与端口：
+# 默认仅绑定本机回环 "127.0.0.1" 避免意外暴露全网卡；
+# 生产内网部署时请修改为具体运维管理网卡 IP（如 "10.10.20.100"），
+# 或在容器内通过 OPS_HUB_HOST="0.0.0.0" 配合宿主机 OPS_HUB_BIND_IP="10.10.20.100" 精确映射。
+host: "127.0.0.1"
 port: 8443
 
-# 生产环境必须关闭 dev_mode，强制校验 API Key 与 mTLS 客户端证书
+# 生产环境必须保持 dev_mode: false，强制校验 RBAC API Key、控制台登录态/CSRF 与 mTLS/Agent Token
 dev_mode: false
 
 # ------------------------------------------------------------------------------
-# mTLS 双向认证配置（由 deploy/scripts/gen_mtls_certs.sh 生成）
+# mTLS 双向认证配置（由 deploy/scripts/gen_mtls_certs.sh 生成至 certs/hub/）
+# 严禁在 Hub 宿主机或容器中存放 ca/ (含 ca.key) 或 agents/ 目录
 # ------------------------------------------------------------------------------
 mtls_enabled: true
 ssl_certfile: "/etc/lan-ops-mcp/certs/hub.crt"
@@ -22,7 +42,7 @@ ssl_ca_certs: "/etc/lan-ops-mcp/certs/ca.crt"
 # RBAC API Key 权限矩阵
 # 支持角色:
 #   - mcp_client : 私有模型 / Copilot 网关调用 MCP 工具（受四道安全红线约束）
-#   - it_admin   : 运维管理员，可在 Web 控制台查看主机、审批变更提案、查看审计链
+#   - it_admin   : 运维管理员，可在 Web 控制台登录查看主机、审批变更提案、查看审计链
 #   - auditor    : 安全审计员，仅允许只读查询审计日志与哈希链完整性校验
 # 上线前请务必使用 `openssl rand -hex 24` 替换下方示例密钥
 # ------------------------------------------------------------------------------
@@ -38,7 +58,15 @@ api_keys:
     role: "auditor"
 
 # ------------------------------------------------------------------------------
-# SQLite 审计与元数据持久化（支持防篡改哈希链校验 /api/audit/verify）
+# 端侧 Agent 主机独立接入令牌（host_id -> token，与 mTLS 证书 CN 双重绑定校验）
+# 每台主机应使用 `openssl rand -hex 32` 生成独立高熵令牌，并与端侧 agent.yaml 的 agent_token 一致
+# ------------------------------------------------------------------------------
+agent_tokens:
+  "pc-mes-001": "replace-with-unique-64hex-agent-token-for-pc-mes-001"
+  "pc-erp-001": "replace-with-unique-64hex-agent-token-for-pc-erp-001"
+
+# ------------------------------------------------------------------------------
+# SQLite 审计与元数据持久化（WAL 模式 + 防篡改哈希链 /api/audit/verify，须单 worker 部署）
 # ------------------------------------------------------------------------------
 db_path: "/var/lib/lan-ops-mcp/ops_hub.db"
 
@@ -116,6 +144,7 @@ tool_policies:
 
 # ------------------------------------------------------------------------------
 # 4 个受控自愈 Runbook 强白名单策略（与 hub/config.py RunbookPolicy 字段完全对齐）
+# 安全红线：所有变更/执行类 Runbook 统一强制 requires_user_approval: true
 # ------------------------------------------------------------------------------
 runbooks:
   restart_service:
@@ -142,7 +171,7 @@ runbooks:
     runbook_id: "network_repair"
     description: "执行预定义的内网网络自愈动作（刷新 DNS、重置代理、重挂共享盘）"
     high_risk: false
-    requires_user_approval: false
+    requires_user_approval: true
     allowed_params:
       action:
         - "flush_dns"
@@ -153,7 +182,7 @@ runbooks:
     runbook_id: "clear_client_cache"
     description: "清理白名单企业桌面客户端本地缓存（默认保留登录态）"
     high_risk: false
-    requires_user_approval: false
+    requires_user_approval: true
     allowed_params:
       app_id:
         - "erp"
@@ -168,7 +197,7 @@ runbooks:
     runbook_id: "collect_diag_bundle"
     description: "采集只读脱敏诊断包用于离线排查"
     high_risk: false
-    requires_user_approval: false
+    requires_user_approval: true
     allowed_params:
       scope:
         - "basic"

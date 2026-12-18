@@ -3,10 +3,10 @@ package diag
 import "errors"
 
 // CaptureOCRParams defines input for capture_error_window_ocr.
+// Secondary confirmation MUST come from local endpoint control (/api/ocr/confirm), never from RPC params.
 type CaptureOCRParams struct {
-	UserConfirmed bool   `json:"user_confirmed"`
-	UploadToHub   bool   `json:"upload_to_hub,omitempty"`
-	TargetHint    string `json:"target_hint,omitempty"`
+	UploadToHub bool   `json:"upload_to_hub,omitempty"`
+	TargetHint  string `json:"target_hint,omitempty"`
 }
 
 // WindowRect describes window bounds in screen coordinates.
@@ -32,14 +32,21 @@ type CaptureOCRResult struct {
 	Note               string     `json:"note,omitempty"`
 }
 
-// checkOCRConfirmation enforces secondary user confirmation before window capture.
-func (i *Inspector) checkOCRConfirmation(p CaptureOCRParams) error {
-	localConfirmed := false
-	if i.sessions != nil {
-		localConfirmed = i.sessions.ConsumeOCRConfirmation()
+var errSecondaryConfirmationRequired = errors.New("secondary_confirmation_required: employee must confirm window capture on endpoint")
+
+// hasLocalOCRConfirmation checks (without consuming) whether the local employee confirmed OCR capture.
+func (i *Inspector) hasLocalOCRConfirmation() error {
+	if i.sessions == nil || !i.sessions.HasOCRConfirmation() {
+		return errSecondaryConfirmationRequired
 	}
-	if !p.UserConfirmed && !localConfirmed {
-		return errors.New("secondary_confirmation_required: employee must confirm window capture on endpoint")
+	return nil
+}
+
+// consumeLocalOCRConfirmation atomically consumes the one-time local OCR confirmation flag.
+// Must only be called after all preflight checks pass and capture is actually executed.
+func (i *Inspector) consumeLocalOCRConfirmation() error {
+	if i.sessions == nil || !i.sessions.ConsumeOCRConfirmation() {
+		return errSecondaryConfirmationRequired
 	}
 	return nil
 }

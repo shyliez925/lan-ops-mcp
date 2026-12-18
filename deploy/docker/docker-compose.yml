@@ -1,13 +1,15 @@
 # ==============================================================================
-# Lan-Ops-MCP 内网 Docker Compose 一键编排
+# Lan-Ops-MCP 内网 Docker Compose 生产编排
 #
 # 启动前准备：
-#   1. 生成 mTLS 证书：
+#   1. 在离线/受控签发机生成分层 mTLS 证书：
 #      ./deploy/scripts/gen_mtls_certs.sh --out-dir ./deploy/certs --hub-ip 10.10.20.100 --host-id pc-erp-001
-#   2. 复制并修改生产配置（替换 API Key 与内网参数）：
+#   2. 仅将 ./deploy/certs/hub/ 目录下的 3 个文件（ca.crt, hub.crt, hub.key）拷贝至 Hub 宿主机：
+#      !!! 严禁将 deploy/certs/ca/（含 ca.key）或 deploy/certs/agents/（含终端私钥）放进容器宿主机或挂载进容器 !!!
+#   3. 复制并修改生产配置（替换 api_keys、agent_tokens 与内网参数）：
 #      cp deploy/config/hub.example.yaml deploy/config/hub.yaml
-#   3. 启动服务：
-#      docker compose -f deploy/docker/docker-compose.yml up -d --build
+#   4. 单 worker 启动服务（SQLite WAL 防篡改哈希链与内存连接池要求单进程 workers=1）：
+#      OPS_HUB_BIND_IP=10.10.20.100 docker compose -f deploy/docker/docker-compose.yml up -d --build
 # ==============================================================================
 
 services:
@@ -23,10 +25,11 @@ services:
     container_name: lan-ops-mcp-hub
     restart: unless-stopped
     ports:
-      # 建议在生产宿主机上绑定至具体内网管理 IP，如 "10.10.20.100:8443:8443"
-      - "${OPS_HUB_BIND_IP:-0.0.0.0}:8443:8443"
+      # 默认仅绑定宿主机回环 127.0.0.1；生产环境请显式通过 OPS_HUB_BIND_IP 绑定内网管理网卡 IP（如 10.10.20.100）
+      - "${OPS_HUB_BIND_IP:-127.0.0.1}:8443:8443"
     environment:
-      # Hub 运行参数（优先级高于 hub.yaml 中的同名字段）
+      # Hub 运行参数（环境变量优先级高于 hub.yaml 中的同名字段）
+      # 注意：必须保持单进程单 worker（默认 uvicorn 单 worker），严禁配置多 worker 并发写 SQLite WAL
       OPS_HUB_CONFIG: "/etc/lan-ops-mcp/hub.yaml"
       OPS_HUB_HOST: "0.0.0.0"
       OPS_HUB_PORT: "8443"
@@ -57,9 +60,19 @@ services:
     volumes:
       # 持久化 SQLite 审计日志与主机注册元数据
       - ops_hub_data:/var/lib/lan-ops-mcp
-      # 只读挂载生产配置文件与 mTLS 证书目录
+      # 只读挂载生产配置文件
       - ../config/hub.yaml:/etc/lan-ops-mcp/hub.yaml:ro
-      - ../certs:/etc/lan-ops-mcp/certs:ro
+      # ========================================================================
+      # 【安全红线 / 最小权限证书挂载】
+      # 仅逐文件只读挂载 ../certs/hub/ 下的 3 个 Hub 必需证书文件：
+      #   - ca.crt（仅公钥，用于校验 Agent 客户端证书）
+      #   - hub.crt / hub.key（仅 Hub 服务端身份）
+      # 严禁挂载 ../certs 根目录，严禁将 ../certs/ca/（含 ca.key）或
+      # ../certs/agents/（含各终端 agent.key）放进容器宿主机或挂载进容器！
+      # ========================================================================
+      - ../certs/hub/ca.crt:/etc/lan-ops-mcp/certs/ca.crt:ro
+      - ../certs/hub/hub.crt:/etc/lan-ops-mcp/certs/hub.crt:ro
+      - ../certs/hub/hub.key:/etc/lan-ops-mcp/certs/hub.key:ro
     networks:
       - lan-ops-net
 

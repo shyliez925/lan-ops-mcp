@@ -14,7 +14,7 @@ type MemoryInfo struct {
 	UsedMB  uint64 `json:"used_mb"`
 }
 
-// DiskInfo represents primary disk statistics in gigabytes.
+// DiskInfo represents disk statistics in gigabytes.
 type DiskInfo struct {
 	Path    string  `json:"path"`
 	TotalGB float64 `json:"total_gb"`
@@ -31,6 +31,7 @@ type HostHealthResult struct {
 	CPUCores    int        `json:"cpu_cores"`
 	Memory      MemoryInfo `json:"memory"`
 	Disk        DiskInfo   `json:"disk"`
+	Disks       []DiskInfo `json:"disks,omitempty"`
 	IntranetIPs []string   `json:"intranet_ips"`
 	CollectedAt string     `json:"collected_at"`
 }
@@ -44,7 +45,13 @@ func (i *Inspector) GetHostHealth() (*HostHealthResult, error) {
 	}
 
 	mem := readMemoryInfo()
-	disk := readDiskInfo()
+	disks := readDisksInfo()
+	var primaryDisk DiskInfo
+	if len(disks) > 0 {
+		primaryDisk = disks[0]
+	} else {
+		primaryDisk = readDiskInfo()
+	}
 	ips := listIntranetIPs()
 
 	return &HostHealthResult{
@@ -54,7 +61,8 @@ func (i *Inspector) GetHostHealth() (*HostHealthResult, error) {
 		Arch:        runtime.GOARCH,
 		CPUCores:    runtime.NumCPU(),
 		Memory:      mem,
-		Disk:        disk,
+		Disk:        primaryDisk,
+		Disks:       disks,
 		IntranetIPs: ips,
 		CollectedAt: time.Now().UTC().Format(time.RFC3339),
 	}, nil

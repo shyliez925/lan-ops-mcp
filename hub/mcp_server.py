@@ -2,17 +2,33 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import Any, Dict, List, Optional, Tuple
+import re
+from typing import Any, Dict, List, Literal, Optional, Tuple, Type
+
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
 try:
-    from .agent_manager import AgentError, AgentManager, HostOfflineError, UnauthorizedHostError
+    from .agent_manager import (
+        AgentError,
+        AgentManager,
+        AgentTimeoutError,
+        HostOfflineError,
+        UnauthorizedHostError,
+    )
     from .audit import AuditStore
     from .config import HubConfig
     from .redactor import redact_data, redact_text, wrap_untrusted
     from .runbook_engine import RunbookEngine, RunbookValidationError
 except ImportError:
-    from agent_manager import AgentError, AgentManager, HostOfflineError, UnauthorizedHostError
+    from agent_manager import (
+        AgentError,
+        AgentManager,
+        AgentTimeoutError,
+        HostOfflineError,
+        UnauthorizedHostError,
+    )
     from audit import AuditStore
     from config import HubConfig
     from redactor import redact_data, redact_text, wrap_untrusted
@@ -38,6 +54,219 @@ PROPOSAL_TOOL_TO_RUNBOOK = {
     "propose_clear_client_cache": "clear_client_cache",
     "propose_collect_diag_bundle": "collect_diag_bundle",
 }
+
+_SAFE_HOST_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+_SAFE_APP_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_SAFE_CONFIG_KEY_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+_SAFE_FILTER_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+_SAFE_HOSTNAME_RE = re.compile(r"^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$")
+
+
+def _validate_safe_host_id(value: str) -> str:
+    v = value.strip()
+    if not v or ".." in v or not _SAFE_HOST_ID_RE.fullmatch(v):
+        raise ValueError("Invalid host_id")
+    return v
+
+
+def _validate_safe_app_id(value: str) -> str:
+    v = value.strip()
+    if not v or ".." in v or "/" in v or "\\" in v or not _SAFE_APP_ID_RE.fullmatch(v):
+        raise ValueError("Invalid app_id")
+    return v
+
+
+def _validate_network_target(raw: str) -> str:
+    target = raw.strip()
+    if not target or len(target) > 255 or ".." in target or any(ch.isspace() for ch in target):
+        raise ValueError("Invalid network target")
+    if any(ch in target for ch in ";|&$`'\"<>\\"):
+        raise ValueError("Forbidden characters in target")
+
+    host_part = target
+    port_part: Optional[str] = None
+    if ":" in target:
+        parts = target.rsplit(":", 1)
+        host_part, port_part = parts[0], parts[1]
+        if not port_part.isdigit():
+            raise ValueError("Invalid port number")
+        port_num = int(port_part)
+        if port_num < 1 or port_num > 65535:
+            raise ValueError("Port out of range (1-65535)")
+
+    if not _SAFE_HOSTNAME_RE.fullmatch(host_part):
+        raise ValueError("Invalid hostname or IP in target")
+    return target
+
+
+# ----------------------------------------------------------------------
+# Strict Pydantic v2 Input Models for All 8 Read-Only MCP Tools
+# ----------------------------------------------------------------------
+class ListAuthorizedHostsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class GetHostHealthArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str
+
+    @field_validator("host_id")
+    @classmethod
+    def check_host_id(cls, v: str) -> str:
+        return _validate_safe_host_id(v)
+
+
+class CheckNetworkReachabilityArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str
+    targets: List[str] = Field(..., min_length=1, max_length=20)
+
+    @field_validator("host_id")
+    @classmethod
+    def check_host_id(cls, v: str) -> str:
+        return _validate_safe_host_id(v)
+
+    @field_validator("targets")
+    @classmethod
+    def check_targets(cls, v: List[str]) -> List[str]:
+        return [_validate_network_target(item) for item in v]
+
+
+class InspectProcessesServicesArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str
+    filter_name: Optional[str] = None
+
+    @field_validator("host_id")
+    @classmethod
+    def check_host_id(cls, v: str) -> str:
+        return _validate_safe_host_id(v)
+
+    @field_validator("filter_name")
+    @classmethod
+    def check_filter_name(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned or ".." in cleaned or not _SAFE_FILTER_RE.fullmatch(cleaned):
+            raise ValueError("Invalid filter_name")
+        return cleaned
+
+
+class TailAppLogsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str
+    app_id: str
+    lines: StrictInt = Field(default=100, ge=1, le=500)
+
+    @field_validator("host_id")
+    @classmethod
+    def check_host_id(cls, v: str) -> str:
+        return _validate_safe_host_id(v)
+
+    @field_validator("app_id")
+    @classmethod
+    def check_app_id(cls, v: str) -> str:
+        return _validate_safe_app_id(v)
+
+
+class QueryWindowsEventsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str
+    log_name: Literal["Application", "System"] = "Application"
+    level: Literal["Error", "Warning", "Information"] = "Error"
+    limit: StrictInt = Field(default=50, ge=1, le=200)
+
+    @field_validator("host_id")
+    @classmethod
+    def check_host_id(cls, v: str) -> str:
+        return _validate_safe_host_id(v)
+
+
+class ReadAppConfigArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str
+    app_id: str
+    config_key: Optional[str] = None
+
+    @field_validator("host_id")
+    @classmethod
+    def check_host_id(cls, v: str) -> str:
+        return _validate_safe_host_id(v)
+
+    @field_validator("app_id")
+    @classmethod
+    def check_app_id(cls, v: str) -> str:
+        return _validate_safe_app_id(v)
+
+    @field_validator("config_key")
+    @classmethod
+    def check_config_key(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if (
+            not cleaned
+            or ".." in cleaned
+            or "/" in cleaned
+            or "\\" in cleaned
+            or not _SAFE_CONFIG_KEY_RE.fullmatch(cleaned)
+        ):
+            raise ValueError("Invalid config_key")
+        return cleaned
+
+
+class CaptureErrorWindowOcrArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str
+    window_title_hint: Optional[str] = Field(default=None, max_length=128)
+
+    @field_validator("host_id")
+    @classmethod
+    def check_host_id(cls, v: str) -> str:
+        return _validate_safe_host_id(v)
+
+    @field_validator("window_title_hint")
+    @classmethod
+    def check_hint(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        if any(ch in v for ch in "\r\n\x00") or ".." in v:
+            raise ValueError("Invalid window_title_hint")
+        return v.strip()
+
+
+READ_ONLY_ARG_MODELS: Dict[str, Type[BaseModel]] = {
+    "list_authorized_hosts": ListAuthorizedHostsArgs,
+    "get_host_health": GetHostHealthArgs,
+    "check_network_reachability": CheckNetworkReachabilityArgs,
+    "inspect_processes_services": InspectProcessesServicesArgs,
+    "tail_app_logs": TailAppLogsArgs,
+    "query_windows_events": QueryWindowsEventsArgs,
+    "read_app_config": ReadAppConfigArgs,
+    "capture_error_window_ocr": CaptureErrorWindowOcrArgs,
+}
+
+
+def _tool_error_result(error_code: str, message: str) -> Dict[str, Any]:
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {"error_code": error_code, "message": message}, ensure_ascii=False
+                ),
+            }
+        ],
+        "isError": True,
+    }
 
 
 class MCPServer:
@@ -147,6 +376,7 @@ class MCPServer:
                     "properties": {
                         "host_id": {"type": "string"},
                         "app_id": {"type": "string"},
+                        "config_key": {"type": "string", "description": "Optional configuration key"},
                     },
                     "required": ["host_id", "app_id"],
                     "additionalProperties": False,
@@ -328,40 +558,45 @@ class MCPServer:
         *,
         actor: str,
     ) -> Dict[str, Any]:
-        # 1. list_authorized_hosts (no target host authorization required)
-        if tool_name == "list_authorized_hosts":
-            hosts = self.agent_manager.list_authorized_hosts()
-            self.audit.log_event(
-                actor=actor,
-                action="mcp_tool_call",
-                tool_or_runbook=tool_name,
-                status="OK",
-                details={"authorized_count": len(hosts)},
-            )
-            return {
-                "content": [
-                    {"type": "text", "text": json.dumps({"hosts": hosts}, ensure_ascii=False)}
-                ],
-                "isError": False,
-            }
-
-        # 2. Other 7 read-only tools -> enforce active authorization, redact & wrap untrusted
+        # 1 & 2. All 8 read-only tools -> strict Pydantic validation (extra="forbid") first
         if tool_name in READ_ONLY_TOOLS:
-            host_id = str(arguments.get("host_id") or "").strip()
-            if not host_id:
-                self.audit.log_event(
+            model_cls = READ_ONLY_ARG_MODELS[tool_name]
+            try:
+                validated = model_cls(**arguments)
+            except ValidationError as exc:
+                raw_host = arguments.get("host_id") if isinstance(arguments, dict) else None
+                await asyncio.to_thread(
+                    self.audit.log_event,
+                    actor=actor,
+                    action="mcp_tool_validation_failed",
+                    host_id=str(raw_host) if isinstance(raw_host, str) and raw_host.strip() else None,
+                    tool_or_runbook=tool_name,
+                    status="DENIED",
+                    details={"error": str(exc)},
+                )
+                return _tool_error_result("INVALID_PARAMETERS", "Tool argument validation failed.")
+
+            cleaned_args = validated.model_dump(exclude_none=True)
+
+            if tool_name == "list_authorized_hosts":
+                hosts = self.agent_manager.list_authorized_hosts()
+                await asyncio.to_thread(
+                    self.audit.log_event,
                     actor=actor,
                     action="mcp_tool_call",
                     tool_or_runbook=tool_name,
-                    status="DENIED",
-                    details={"error": "Missing host_id"},
+                    status="OK",
+                    details={"authorized_count": len(hosts)},
                 )
                 return {
-                    "content": [{"type": "text", "text": "Error: 'host_id' is required."}],
-                    "isError": True,
+                    "content": [
+                        {"type": "text", "text": json.dumps({"hosts": hosts}, ensure_ascii=False)}
+                    ],
+                    "isError": False,
                 }
 
-            rpc_params = {k: v for k, v in arguments.items() if k != "host_id"}
+            host_id = cleaned_args["host_id"]
+            rpc_params = {k: v for k, v in cleaned_args.items() if k != "host_id"}
             try:
                 rpc_resp = await self.agent_manager.call_agent(
                     host_id,
@@ -370,7 +605,8 @@ class MCPServer:
                     require_auth=True,
                 )
             except UnauthorizedHostError as exc:
-                self.audit.log_event(
+                await asyncio.to_thread(
+                    self.audit.log_event,
                     actor=actor,
                     action="mcp_tool_denied",
                     host_id=host_id,
@@ -378,12 +614,13 @@ class MCPServer:
                     status="UNAUTHORIZED",
                     details={"error": str(exc)},
                 )
-                return {
-                    "content": [{"type": "text", "text": f"Unauthorized: {exc}"}],
-                    "isError": True,
-                }
+                return _tool_error_result(
+                    "HOST_UNAUTHORIZED",
+                    "Unauthorized: target host does not have an active authorization session.",
+                )
             except HostOfflineError as exc:
-                self.audit.log_event(
+                await asyncio.to_thread(
+                    self.audit.log_event,
                     actor=actor,
                     action="mcp_tool_error",
                     host_id=host_id,
@@ -391,12 +628,21 @@ class MCPServer:
                     status="OFFLINE",
                     details={"error": str(exc)},
                 )
-                return {
-                    "content": [{"type": "text", "text": f"Host offline: {exc}"}],
-                    "isError": True,
-                }
+                return _tool_error_result("HOST_OFFLINE", "Target host is offline.")
+            except AgentTimeoutError as exc:
+                await asyncio.to_thread(
+                    self.audit.log_event,
+                    actor=actor,
+                    action="mcp_tool_error",
+                    host_id=host_id,
+                    tool_or_runbook=tool_name,
+                    status="TIMEOUT",
+                    details={"error": str(exc)},
+                )
+                return _tool_error_result("AGENT_TIMEOUT", "Endpoint RPC timed out.")
             except AgentError as exc:
-                self.audit.log_event(
+                await asyncio.to_thread(
+                    self.audit.log_event,
                     actor=actor,
                     action="mcp_tool_error",
                     host_id=host_id,
@@ -404,10 +650,7 @@ class MCPServer:
                     status="ERROR",
                     details={"error": str(exc)},
                 )
-                return {
-                    "content": [{"type": "text", "text": f"Agent error: {exc}"}],
-                    "isError": True,
-                }
+                return _tool_error_result("AGENT_RPC_ERROR", "Endpoint RPC execution failed.")
 
             raw_data = rpc_resp.get("data", {})
             redacted_obj, count_obj = redact_data(raw_data)
@@ -421,7 +664,8 @@ class MCPServer:
             total_redactions = count_obj + second_pass.redaction_count
             wrapped = wrap_untrusted(f"{host_id}:{tool_name}", second_pass.text)
 
-            self.audit.log_event(
+            await asyncio.to_thread(
+                self.audit.log_event,
                 actor=actor,
                 action="mcp_tool_call",
                 host_id=host_id,
@@ -444,7 +688,8 @@ class MCPServer:
                 k: v for k, v in arguments.items() if k not in {"host_id", "reason"}
             }
             try:
-                proposal = self.runbook_engine.create_proposal(
+                proposal = await asyncio.to_thread(
+                    self.runbook_engine.create_proposal,
                     host_id=host_id,
                     runbook_id=runbook_id,
                     params=runbook_params,
@@ -452,7 +697,8 @@ class MCPServer:
                     requested_by=actor,
                 )
             except RunbookValidationError as exc:
-                self.audit.log_event(
+                await asyncio.to_thread(
+                    self.audit.log_event,
                     actor=actor,
                     action="proposal_rejected_validation",
                     host_id=host_id or None,
@@ -460,10 +706,11 @@ class MCPServer:
                     status="DENIED",
                     details={"error": str(exc), "params": runbook_params},
                 )
-                return {
-                    "content": [{"type": "text", "text": f"Validation error: {exc}"}],
-                    "isError": True,
-                }
+                # Normalized error without leaking internal whitelist or Pydantic internals
+                return _tool_error_result(
+                    "INVALID_PARAMETERS",
+                    "Runbook parameter validation failed.",
+                )
 
             payload = {
                 "proposal_id": proposal["proposal_id"],
@@ -480,13 +727,11 @@ class MCPServer:
             }
 
         # Unknown tool
-        self.audit.log_event(
+        await asyncio.to_thread(
+            self.audit.log_event,
             actor=actor,
             action="mcp_tool_unknown",
             tool_or_runbook=tool_name,
             status="DENIED",
         )
-        return {
-            "content": [{"type": "text", "text": f"Unknown tool: {tool_name}"}],
-            "isError": True,
-        }
+        return _tool_error_result("UNKNOWN_TOOL", "Unknown tool requested.")

@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'" />
   <title>局域网私有模型 AI 运维平台 · IT 审批运维控制台</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
@@ -28,6 +29,20 @@
           <span class="status-dot" id="hubStatusDot"></span>
           <span id="hubStatusText">正在连接 Hub...</span>
         </div>
+
+        <div class="auth-identity-pill" id="authIdentityPill" title="当前登录身份与角色">
+          <span class="auth-identity-name" id="authUserName">未登录</span>
+          <span class="badge badge-neutral" id="authUserRole">--</span>
+          <span class="badge badge-warning hidden" id="authDevModeBadge">DEV</span>
+        </div>
+
+        <button class="btn btn-secondary btn-sm hidden" id="btnOpenLogin" type="button">
+          管理员登录
+        </button>
+
+        <button class="btn btn-ghost btn-sm hidden" id="btnLogout" type="button">
+          退出登录
+        </button>
 
         <label class="toggle-control" title="每 5 秒自动刷新终端、提案与审计状态">
           <input type="checkbox" id="autoRefreshToggle" checked />
@@ -288,6 +303,39 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- 管理员认证登录模态框 -->
+  <div id="authModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="authModalTitle" class="modal-title">管理员认证登录</h2>
+        <p class="modal-subtitle">
+          请输入 Hub 分配的 API Key。登录成功后，服务端将通过 <code>HttpOnly; SameSite=Strict</code> Cookie 维护会话，并在内存中下发 CSRF 防护令牌。
+        </p>
+      </div>
+
+      <div id="authErrorBanner" class="banner banner-danger hidden"></div>
+
+      <form id="authLoginForm" class="auth-form" autocomplete="off">
+        <div class="form-row">
+          <label class="form-label" for="authApiKeyInput">API Key</label>
+          <input
+            type="password"
+            id="authApiKeyInput"
+            class="input-field"
+            placeholder="请输入管理员或审计员 API Key..."
+            autocomplete="off"
+            required
+          />
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-primary btn-block" id="btnAuthSubmit" type="submit">
+            验证并登录控制台
+          </button>
+        </div>
+      </form>
+    </div>
   </div>
 
   <!-- Toast 通知容器 -->

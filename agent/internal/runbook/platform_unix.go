@@ -3,6 +3,7 @@
 package runbook
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -18,7 +19,7 @@ func (u *unixPlatformOps) RestartService(serviceName string) (string, error) {
 	// Deterministic fixed binary call with a single whitelisted service argument (never a shell).
 	path, err := exec.LookPath("systemctl")
 	if err != nil {
-		return fmt.Sprintf("linux test mode: systemctl not present, simulated restart for %s", serviceName), nil
+		return "", fmt.Errorf("restart_service unavailable: systemctl binary not found: %w", err)
 	}
 	out, err := exec.Command(path, "restart", serviceName).CombinedOutput()
 	if err != nil {
@@ -28,19 +29,21 @@ func (u *unixPlatformOps) RestartService(serviceName string) (string, error) {
 }
 
 func (u *unixPlatformOps) FlushDNS() (string, error) {
-	if path, err := exec.LookPath("resolvectl"); err == nil {
-		out, err := exec.Command(path, "flush-caches").CombinedOutput()
-		if err == nil {
-			return "resolvectl flush-caches succeeded: " + strings.TrimSpace(string(out)), nil
-		}
+	path, err := exec.LookPath("resolvectl")
+	if err != nil {
+		return "", fmt.Errorf("flush_dns unavailable: resolvectl binary not found: %w", err)
 	}
-	return "linux test mode: dns cache flush simulated", nil
+	out, err := exec.Command(path, "flush-caches").CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("resolvectl flush-caches failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return "resolvectl flush-caches succeeded: " + strings.TrimSpace(string(out)), nil
 }
 
 func (u *unixPlatformOps) ResetProxy() (string, error) {
-	return "linux test mode: proxy settings reset simulated", nil
+	return "", errors.New("reset_proxy is not supported on unix/linux endpoints (missing Windows netsh dependency)")
 }
 
 func (u *unixPlatformOps) RemapShare(drive, uncPath string) (string, error) {
-	return fmt.Sprintf("linux test mode: share remap simulated (%s -> %s)", drive, uncPath), nil
+	return "", fmt.Errorf("remap_share (%s -> %s) is not supported on unix/linux endpoints (missing Windows net.exe dependency)", drive, uncPath)
 }

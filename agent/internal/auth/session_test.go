@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -28,6 +29,9 @@ func TestSessionGrantValidateRevokeAndExpiry(t *testing.T) {
 	}
 	if !snap.Authorized || snap.SessionToken == "" || snap.User != "zhangsan" {
 		t.Fatalf("unexpected snapshot after Grant: %+v", snap)
+	}
+	if !strings.HasPrefix(snap.SessionHint(), snap.SessionToken[:4]) || !strings.HasSuffix(snap.SessionHint(), "****") {
+		t.Fatalf("unexpected session hint: %q", snap.SessionHint())
 	}
 	if !mgr.Validate(snap.SessionToken) {
 		t.Fatal("expected valid token to pass Validate")
@@ -69,7 +73,7 @@ func TestSessionGrantValidateRevokeAndExpiry(t *testing.T) {
 	}
 }
 
-func TestLocalControlServerLoopbackOnly(t *testing.T) {
+func TestLocalControlServerSecurityHeadersHostCSRFOriginAndRedaction(t *testing.T) {
 	mgr := NewSessionManager(15*time.Minute, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -79,33 +83,152 @@ func TestLocalControlServerLoopbackOnly(t *testing.T) {
 		t.Fatal("expected non-loopback address 0.0.0.0 to be rejected")
 	}
 
-	// Test HTTP endpoints via httptest
-	handler := mgr.LocalControlHandler()
+	const bindAddr = "127.0.0.1:19876"
+	handler := mgr.LocalControlHandlerForAddr(bindAddr)
 
-	// Grant via POST /api/grant
-	req := httptest.NewRequest(http.MethodPost, "/api/grant", bytes.NewBufferString(`{"user":"emp01","duration_minutes":15}`))
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 on /api/grant, got %d", rec.Code)
+	// 1. DNS Rebinding protection: wrong Host header MUST return 403
+	badHostReq := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	badHostReq.Host = "evil.attacker.com:19876"
+	badHostRec := httptest.NewRecorder()
+	handler.ServeHTTP(badHostRec, badHostReq)
+	if badHostRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for forged Host header, got %d", badHostRec.Code)
+	}
+	if badHostRec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("expected X-Frame-Options: DENY on 403 response")
+	}
+
+	// 2. GET / returns HTML with security headers and CSRF token
+	getReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	getReq.Host = bindAddr
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /, got %d", getRec.Code)
+	}
+	if getRec.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing X-Frame-Options: DENY, got %q", getRec.Header().Get("X-Frame-Options"))
+	}
+	if getRec.Header().Get("Content-Security-Policy") != "default-src 'self'; frame-ancestors 'none'" {
+		t.Fatalf("unexpected CSP header: %q", getRec.Header().Get("Content-Security-Policy"))
+	}
+	csrfToken := getRec.Header().Get("X-CSRF-Token")
+	if csrfToken == "" || !strings.Contains(getRec.Body.String(), csrfToken) {
+		t.Fatalf("expected CSRF token in GET / header and HTML meta tag")
+	}
+
+	// 3. POST /api/grant without Content-Type: application/json -> 415
+	noCTReq := httptest.NewRequest(http.MethodPost, "/api/grant", bytes.NewBufferString(`{}`))
+	noCTReq.Host = bindAddr
+	noCTReq.Header.Set("X-CSRF-Token", csrfToken)
+	noCTRec := httptest.NewRecorder()
+	handler.ServeHTTP(noCTRec, noCTReq)
+	if noCTRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for missing Content-Type, got %d", noCTRec.Code)
+	}
+
+	// 4. POST /api/grant with evil Origin -> 403
+	badOriginReq := httptest.NewRequest(http.MethodPost, "/api/grant", bytes.NewBufferString(`{}`))
+	badOriginReq.Host = bindAddr
+	badOriginReq.Header.Set("Content-Type", "application/json")
+	badOriginReq.Header.Set("Origin", "http://evil.com")
+	badOriginReq.Header.Set("X-CSRF-Token", csrfToken)
+	badOriginRec := httptest.NewRecorder()
+	handler.ServeHTTP(badOriginRec, badOriginReq)
+	if badOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for bad Origin, got %d", badOriginRec.Code)
+	}
+
+	// 5. POST /api/grant without/wrong X-CSRF-Token -> 403
+	badCSRFReq := httptest.NewRequest(http.MethodPost, "/api/grant", bytes.NewBufferString(`{}`))
+	badCSRFReq.Host = bindAddr
+	badCSRFReq.Header.Set("Content-Type", "application/json")
+	badCSRFReq.Header.Set("Origin", "http://"+bindAddr)
+	badCSRFReq.Header.Set("X-CSRF-Token", "wrong-token")
+	badCSRFRec := httptest.NewRecorder()
+	handler.ServeHTTP(badCSRFRec, badCSRFReq)
+	if badCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for bad CSRF token, got %d", badCSRFRec.Code)
+	}
+
+	// 6. POST /api/grant with malformed JSON -> 400
+	badJSONReq := httptest.NewRequest(http.MethodPost, "/api/grant", bytes.NewBufferString(`{"user":`))
+	badJSONReq.Host = bindAddr
+	badJSONReq.Header.Set("Content-Type", "application/json")
+	badJSONReq.Header.Set("X-CSRF-Token", csrfToken)
+	badJSONRec := httptest.NewRecorder()
+	handler.ServeHTTP(badJSONRec, badJSONReq)
+	if badJSONRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for malformed JSON, got %d", badJSONRec.Code)
+	}
+
+	// 7. Valid POST /api/grant succeeds and hides plaintext token
+	grantReq := httptest.NewRequest(http.MethodPost, "/api/grant", bytes.NewBufferString(`{"user":"emp01","duration_minutes":15}`))
+	grantReq.Host = bindAddr
+	grantReq.Header.Set("Content-Type", "application/json; charset=utf-8")
+	grantReq.Header.Set("Origin", "http://"+bindAddr)
+	grantReq.Header.Set("X-CSRF-Token", csrfToken)
+	grantRec := httptest.NewRecorder()
+	handler.ServeHTTP(grantRec, grantReq)
+	if grantRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid /api/grant, got %d: %s", grantRec.Code, grantRec.Body.String())
 	}
 	var grantResp map[string]interface{}
-	if err := json.Unmarshal(rec.Body.Bytes(), &grantResp); err != nil {
+	if err := json.Unmarshal(grantRec.Body.Bytes(), &grantResp); err != nil {
 		t.Fatalf("unmarshal grant response: %v", err)
 	}
-	tok, _ := grantResp["session_token"].(string)
-	if tok == "" || !mgr.Validate(tok) {
-		t.Fatalf("expected valid token from /api/grant, got %q", tok)
+	if _, leaked := grantResp["session_token"]; leaked {
+		t.Fatalf("plaintext session_token leaked in /api/grant: %v", grantResp)
+	}
+	if _, leaked := grantResp["session_id"]; leaked {
+		t.Fatalf("plaintext session_id leaked in /api/grant: %v", grantResp)
 	}
 
-	// Revoke via POST /api/revoke
-	req2 := httptest.NewRequest(http.MethodPost, "/api/revoke", nil)
-	rec2 := httptest.NewRecorder()
-	handler.ServeHTTP(rec2, req2)
-	if rec2.Code != http.StatusOK {
-		t.Fatalf("expected 200 on /api/revoke, got %d", rec2.Code)
+	// 8. GET /api/status hides plaintext token and exposes session_hint
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/status", nil)
+	statusReq.Host = bindAddr
+	statusRec := httptest.NewRecorder()
+	handler.ServeHTTP(statusRec, statusReq)
+	if statusRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/status, got %d", statusRec.Code)
 	}
-	if mgr.Validate(tok) {
-		t.Fatal("expected token to be invalidated after /api/revoke")
+	var statusResp map[string]interface{}
+	if err := json.Unmarshal(statusRec.Body.Bytes(), &statusResp); err != nil {
+		t.Fatalf("unmarshal status response: %v", err)
+	}
+	if _, leaked := statusResp["session_token"]; leaked {
+		t.Fatalf("plaintext session_token leaked in /api/status: %v", statusResp)
+	}
+	if _, leaked := statusResp["session_id"]; leaked {
+		t.Fatalf("plaintext session_id leaked in /api/status: %v", statusResp)
+	}
+	hint, _ := statusResp["session_hint"].(string)
+	snap := mgr.Status()
+	if hint != snap.SessionHint() || len(hint) != 8 {
+		t.Fatalf("unexpected session_hint in /api/status: got %q, want %q", hint, snap.SessionHint())
+	}
+
+	// 9. Valid POST /api/ocr/confirm and POST /api/revoke
+	ocrReq := httptest.NewRequest(http.MethodPost, "/api/ocr/confirm", bytes.NewBufferString(`{}`))
+	ocrReq.Host = bindAddr
+	ocrReq.Header.Set("Content-Type", "application/json")
+	ocrReq.Header.Set("X-CSRF-Token", csrfToken)
+	ocrRec := httptest.NewRecorder()
+	handler.ServeHTTP(ocrRec, ocrReq)
+	if ocrRec.Code != http.StatusOK || !mgr.HasOCRConfirmation() {
+		t.Fatalf("expected /api/ocr/confirm to succeed, code=%d", ocrRec.Code)
+	}
+
+	revReq := httptest.NewRequest(http.MethodPost, "/api/revoke", bytes.NewBufferString(`{}`))
+	revReq.Host = bindAddr
+	revReq.Header.Set("Content-Type", "application/json")
+	revReq.Header.Set("X-CSRF-Token", csrfToken)
+	revRec := httptest.NewRecorder()
+	handler.ServeHTTP(revRec, revReq)
+	if revRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /api/revoke, got %d", revRec.Code)
+	}
+	if mgr.Status().Authorized {
+		t.Fatal("expected session to be revoked after /api/revoke")
 	}
 }

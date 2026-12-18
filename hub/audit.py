@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import sqlite3
 import threading
@@ -67,7 +68,14 @@ class AuditStore:
         if db_path != ":memory:":
             Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        # Use autocommit mode (isolation_level=None) so we explicitly manage
+        # BEGIN IMMEDIATE / COMMIT / ROLLBACK transactions for cross-process safety.
+        self._conn = sqlite3.connect(
+            db_path,
+            check_same_thread=False,
+            timeout=30.0,
+            isolation_level=None,
+        )
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
@@ -75,6 +83,7 @@ class AuditStore:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA busy_timeout=5000;")
             cur.execute("PRAGMA foreign_keys=ON;")
             cur.executescript(
                 """
@@ -130,7 +139,6 @@ class AuditStore:
                     ON audit_logs(host_id, action);
                 """
             )
-            self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
@@ -151,34 +159,38 @@ class AuditStore:
         now = utc_now_iso()
         with self._lock:
             cur = self._conn.cursor()
-            # Revoke any prior active sessions for the same host to keep one active session
-            cur.execute(
-                """
-                UPDATE sessions
-                SET status = 'REVOKED', revoked_at = ?
-                WHERE host_id = ? AND status = 'ACTIVE' AND session_token != ?
-                """,
-                (now, host_id, session_token),
-            )
-            cur.execute(
-                """
-                INSERT INTO sessions (
-                    session_token, host_id, user_name, status,
-                    granted_at, expires_at, revoked_at, source
-                ) VALUES (?, ?, ?, 'ACTIVE', ?, ?, NULL, ?)
-                ON CONFLICT(session_token) DO UPDATE SET
-                    host_id = excluded.host_id,
-                    user_name = excluded.user_name,
-                    status = 'ACTIVE',
-                    expires_at = excluded.expires_at,
-                    revoked_at = NULL,
-                    source = excluded.source
-                """,
-                (session_token, host_id, user_name, now, expires_at, source),
-            )
-            self._conn.commit()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                # Revoke any prior active sessions for the same host to keep one active session
+                cur.execute(
+                    """
+                    UPDATE sessions
+                    SET status = 'REVOKED', revoked_at = ?
+                    WHERE host_id = ? AND status = 'ACTIVE' AND session_token != ?
+                    """,
+                    (now, host_id, session_token),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO sessions (
+                        session_token, host_id, user_name, status,
+                        granted_at, expires_at, revoked_at, source
+                    ) VALUES (?, ?, ?, 'ACTIVE', ?, ?, NULL, ?)
+                    ON CONFLICT(session_token) DO UPDATE SET
+                        host_id = excluded.host_id,
+                        user_name = excluded.user_name,
+                        status = 'ACTIVE',
+                        expires_at = excluded.expires_at,
+                        revoked_at = NULL,
+                        source = excluded.source
+                    """,
+                    (session_token, host_id, user_name, now, expires_at, source),
+                )
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
         return {
-            "session_token": session_token,
             "host_id": host_id,
             "user_name": user_name,
             "status": "ACTIVE",
@@ -196,26 +208,31 @@ class AuditStore:
         now = utc_now_iso()
         with self._lock:
             cur = self._conn.cursor()
-            if session_token:
-                cur.execute(
-                    """
-                    UPDATE sessions
-                    SET status = 'REVOKED', revoked_at = ?
-                    WHERE host_id = ? AND session_token = ? AND status = 'ACTIVE'
-                    """,
-                    (now, host_id, session_token),
-                )
-            else:
-                cur.execute(
-                    """
-                    UPDATE sessions
-                    SET status = 'REVOKED', revoked_at = ?
-                    WHERE host_id = ? AND status = 'ACTIVE'
-                    """,
-                    (now, host_id),
-                )
-            changed = cur.rowcount
-            self._conn.commit()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                if session_token:
+                    cur.execute(
+                        """
+                        UPDATE sessions
+                        SET status = 'REVOKED', revoked_at = ?
+                        WHERE host_id = ? AND session_token = ? AND status = 'ACTIVE'
+                        """,
+                        (now, host_id, session_token),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE sessions
+                        SET status = 'REVOKED', revoked_at = ?
+                        WHERE host_id = ? AND status = 'ACTIVE'
+                        """,
+                        (now, host_id),
+                    )
+                changed = cur.rowcount
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
             return changed
 
     def get_active_session(self, host_id: str) -> Optional[Dict[str, Any]]:
@@ -240,11 +257,16 @@ class AuditStore:
             except Exception:
                 return None
             if exp <= now:
-                cur.execute(
-                    "UPDATE sessions SET status = 'EXPIRED' WHERE session_token = ?",
-                    (record["session_token"],),
-                )
-                self._conn.commit()
+                cur.execute("BEGIN IMMEDIATE")
+                try:
+                    cur.execute(
+                        "UPDATE sessions SET status = 'EXPIRED' WHERE session_token = ?",
+                        (record["session_token"],),
+                    )
+                    cur.execute("COMMIT")
+                except Exception:
+                    cur.execute("ROLLBACK")
+                    raise
                 return None
             return record
 
@@ -265,26 +287,32 @@ class AuditStore:
         now = utc_now_iso()
         params_json = json.dumps(params, sort_keys=True, ensure_ascii=False)
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO proposals (
-                    proposal_id, host_id, runbook_id, params_json, reason,
-                    status, high_risk, requested_by, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)
-                """,
-                (
-                    proposal_id,
-                    host_id,
-                    runbook_id,
-                    params_json,
-                    reason,
-                    1 if high_risk else 0,
-                    requested_by,
-                    now,
-                    now,
-                ),
-            )
-            self._conn.commit()
+            cur = self._conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO proposals (
+                        proposal_id, host_id, runbook_id, params_json, reason,
+                        status, high_risk, requested_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?)
+                    """,
+                    (
+                        proposal_id,
+                        host_id,
+                        runbook_id,
+                        params_json,
+                        reason,
+                        1 if high_risk else 0,
+                        requested_by,
+                        now,
+                        now,
+                    ),
+                )
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
         return self.get_proposal(proposal_id)  # type: ignore[return-value]
 
     def _row_to_proposal(self, row: sqlite3.Row) -> Dict[str, Any]:
@@ -333,6 +361,7 @@ class AuditStore:
         proposal_id: str,
         *,
         status: str,
+        expected_status: Optional[str] = None,
         it_approved_by: Optional[str] = None,
         user_approved: Optional[bool] = None,
         rejected_by: Optional[str] = None,
@@ -340,6 +369,7 @@ class AuditStore:
         result: Optional[Any] = None,
         error_message: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        """Atomically update proposal state; if expected_status is given, requires rowcount == 1."""
         now = utc_now_iso()
         sets = ["status = ?", "updated_at = ?"]
         args: List[Any] = [status, now]
@@ -363,13 +393,27 @@ class AuditStore:
             sets.append("error_message = ?")
             args.append(error_message)
 
+        where = "proposal_id = ?"
         args.append(proposal_id)
+        if expected_status is not None:
+            where += " AND status = ?"
+            args.append(expected_status)
+
         with self._lock:
-            self._conn.execute(
-                f"UPDATE proposals SET {', '.join(sets)} WHERE proposal_id = ?",
-                args,
-            )
-            self._conn.commit()
+            cur = self._conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                cur.execute(
+                    f"UPDATE proposals SET {', '.join(sets)} WHERE {where}",
+                    args,
+                )
+                changed = cur.rowcount
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+            if changed != 1:
+                return None
         return self.get_proposal(proposal_id)
 
     # ------------------------------------------------------------------
@@ -393,46 +437,51 @@ class AuditStore:
         )
         with self._lock:
             cur = self._conn.cursor()
-            cur.execute("SELECT entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1")
-            last_row = cur.fetchone()
-            prev_hash = last_row["entry_hash"] if last_row else GENESIS_HASH
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                cur.execute("SELECT entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1")
+                last_row = cur.fetchone()
+                prev_hash = last_row["entry_hash"] if last_row else GENESIS_HASH
 
-            entry_hash = compute_entry_hash(
-                timestamp=timestamp,
-                actor=actor,
-                action=action,
-                host_id=host_id,
-                tool_or_runbook=tool_or_runbook,
-                proposal_id=proposal_id,
-                status=status,
-                redaction_count=redaction_count,
-                details_json=details_json,
-                prev_hash=prev_hash,
-            )
-            cur.execute(
-                """
-                INSERT INTO audit_logs (
-                    timestamp, actor, action, host_id, tool_or_runbook,
-                    proposal_id, status, redaction_count, details_json,
-                    prev_hash, entry_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    timestamp,
-                    actor,
-                    action,
-                    host_id,
-                    tool_or_runbook,
-                    proposal_id,
-                    status,
-                    redaction_count,
-                    details_json,
-                    prev_hash,
-                    entry_hash,
-                ),
-            )
-            entry_id = cur.lastrowid
-            self._conn.commit()
+                entry_hash = compute_entry_hash(
+                    timestamp=timestamp,
+                    actor=actor,
+                    action=action,
+                    host_id=host_id,
+                    tool_or_runbook=tool_or_runbook,
+                    proposal_id=proposal_id,
+                    status=status,
+                    redaction_count=redaction_count,
+                    details_json=details_json,
+                    prev_hash=prev_hash,
+                )
+                cur.execute(
+                    """
+                    INSERT INTO audit_logs (
+                        timestamp, actor, action, host_id, tool_or_runbook,
+                        proposal_id, status, redaction_count, details_json,
+                        prev_hash, entry_hash
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        timestamp,
+                        actor,
+                        action,
+                        host_id,
+                        tool_or_runbook,
+                        proposal_id,
+                        status,
+                        redaction_count,
+                        details_json,
+                        prev_hash,
+                        entry_hash,
+                    ),
+                )
+                entry_id = cur.lastrowid
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
 
         return {
             "id": entry_id,
@@ -493,8 +542,24 @@ class AuditStore:
             "page_size": page_size,
         }
 
-    def verify_chain(self) -> Dict[str, Any]:
-        """Verify integrity of the entire SHA-256 audit log hash chain."""
+    def export_anchor(self) -> Dict[str, Any]:
+        """Export the latest hash-chain anchor for external tamper/truncation verification."""
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("SELECT COUNT(*) AS cnt FROM audit_logs")
+            total = cur.fetchone()["cnt"]
+            cur.execute("SELECT id, entry_hash FROM audit_logs ORDER BY id DESC LIMIT 1")
+            last_row = cur.fetchone()
+
+        return {
+            "latest_id": last_row["id"] if last_row else 0,
+            "latest_hash": last_row["entry_hash"] if last_row else GENESIS_HASH,
+            "total_entries": total,
+            "exported_at": utc_now_iso(),
+        }
+
+    def verify_chain(self, expected_anchor_hash: Optional[str] = None) -> Dict[str, Any]:
+        """Verify integrity of the entire SHA-256 audit log hash chain and optional external anchor."""
         with self._lock:
             cur = self._conn.execute("SELECT * FROM audit_logs ORDER BY id ASC")
             rows = cur.fetchall()
@@ -510,6 +575,7 @@ class AuditStore:
                     "first_broken_id": row["id"],
                     "error": f"prev_hash mismatch at entry {row['id']}",
                     "latest_hash": latest_hash,
+                    "anchor_matched": False if expected_anchor_hash is not None else None,
                 }
             recomputed = compute_entry_hash(
                 timestamp=row["timestamp"],
@@ -530,9 +596,24 @@ class AuditStore:
                     "first_broken_id": row["id"],
                     "error": f"entry_hash mismatch at entry {row['id']}",
                     "latest_hash": latest_hash,
+                    "anchor_matched": False if expected_anchor_hash is not None else None,
                 }
             expected_prev = row["entry_hash"]
             latest_hash = row["entry_hash"]
+
+        anchor_matched: Optional[bool] = None
+        if expected_anchor_hash is not None:
+            actual_hash = latest_hash if latest_hash is not None else GENESIS_HASH
+            anchor_matched = hmac.compare_digest(actual_hash, expected_anchor_hash)
+            if not anchor_matched:
+                return {
+                    "valid": False,
+                    "total_entries": len(rows),
+                    "first_broken_id": None,
+                    "error": "expected_anchor_hash mismatch (possible tail truncation or tampering)",
+                    "latest_hash": latest_hash,
+                    "anchor_matched": False,
+                }
 
         return {
             "valid": True,
@@ -540,4 +621,5 @@ class AuditStore:
             "first_broken_id": None,
             "error": None,
             "latest_hash": latest_hash,
+            "anchor_matched": anchor_matched,
         }

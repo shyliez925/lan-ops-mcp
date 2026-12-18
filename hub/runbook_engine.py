@@ -1,7 +1,8 @@
-"""Strict 4-runbook whitelist engine with state machine and zero raw-shell execution."""
+"""Strict 4-runbook whitelist engine with atomic state machine and zero raw-shell execution."""
 
 from __future__ import annotations
 
+import asyncio
 import re
 import uuid
 from typing import Any, Dict, Literal, Optional, Type
@@ -9,12 +10,26 @@ from typing import Any, Dict, Literal, Optional, Type
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 try:
-    from .agent_manager import AgentError, AgentManager
+    from .agent_manager import (
+        AgentError,
+        AgentManager,
+        AgentRPCError,
+        AgentTimeoutError,
+        HostOfflineError,
+        UnauthorizedHostError,
+    )
     from .audit import AuditStore
     from .config import HubConfig
     from .redactor import redact_data
 except ImportError:
-    from agent_manager import AgentError, AgentManager
+    from agent_manager import (
+        AgentError,
+        AgentManager,
+        AgentRPCError,
+        AgentTimeoutError,
+        HostOfflineError,
+        UnauthorizedHostError,
+    )
     from audit import AuditStore
     from config import HubConfig
     from redactor import redact_data
@@ -45,6 +60,10 @@ class ProposalNotFoundError(RunbookError):
 
 class InvalidProposalStateError(RunbookError):
     """Raised on illegal proposal state machine transitions."""
+
+
+class UserApprovalRequiredError(RunbookError):
+    """Raised when a high-risk or user-approval-required runbook lacks user_approved=True."""
 
 
 class RestartServiceParams(BaseModel):
@@ -103,7 +122,7 @@ _PARAM_MODELS: Dict[str, Type[BaseModel]] = {
 
 
 class RunbookEngine:
-    """Manages strict whitelist parameter validation and proposal lifecycle execution."""
+    """Manages strict whitelist parameter validation and atomic proposal lifecycle execution."""
 
     def __init__(
         self,
@@ -120,9 +139,7 @@ class RunbookEngine:
     ) -> Dict[str, Any]:
         """Validate runbook_id and params strictly against whitelist schemas and policy."""
         if runbook_id not in ALLOWED_RUNBOOKS or runbook_id not in self.config.runbooks:
-            raise RunbookValidationError(
-                f"Runbook '{runbook_id}' is not in the allowed whitelist: {list(ALLOWED_RUNBOOKS)}"
-            )
+            raise RunbookValidationError(f"Runbook '{runbook_id}' is not permitted.")
 
         if not isinstance(params, dict):
             raise RunbookValidationError("Runbook params must be a JSON object.")
@@ -140,25 +157,25 @@ class RunbookEngine:
             allowed = self.config.allowed_services
             if cleaned["service_id"] not in allowed:
                 raise RunbookValidationError(
-                    f"service_id '{cleaned['service_id']}' is not in allowed whitelist: {allowed}"
+                    f"service_id '{cleaned['service_id']}' is not in allowed whitelist"
                 )
         elif runbook_id == "network_repair":
             allowed = self.config.allowed_network_actions
             if cleaned["action"] not in allowed:
                 raise RunbookValidationError(
-                    f"action '{cleaned['action']}' is not in allowed whitelist: {allowed}"
+                    f"action '{cleaned['action']}' is not in allowed whitelist"
                 )
         elif runbook_id == "clear_client_cache":
             allowed = self.config.allowed_cache_apps
             if cleaned["app_id"] not in allowed:
                 raise RunbookValidationError(
-                    f"app_id '{cleaned['app_id']}' is not in allowed whitelist: {allowed}"
+                    f"app_id '{cleaned['app_id']}' is not in allowed whitelist"
                 )
         elif runbook_id == "collect_diag_bundle":
             allowed = self.config.allowed_diag_scopes
             if cleaned["scope"] not in allowed:
                 raise RunbookValidationError(
-                    f"scope '{cleaned['scope']}' is not in allowed whitelist: {allowed}"
+                    f"scope '{cleaned['scope']}' is not in allowed whitelist"
                 )
 
         return cleaned
@@ -199,7 +216,12 @@ class RunbookEngine:
             tool_or_runbook=runbook_id,
             proposal_id=proposal_id,
             status="PENDING",
-            details={"params": validated_params, "reason": reason.strip(), "high_risk": policy.high_risk},
+            details={
+                "params": validated_params,
+                "reason": reason.strip(),
+                "high_risk": policy.high_risk,
+                "requires_user_approval": policy.requires_user_approval,
+            },
         )
         return proposal
 
@@ -210,8 +232,8 @@ class RunbookEngine:
         it_approved_by: str,
         user_approved: bool = False,
     ) -> Dict[str, Any]:
-        """Transition PENDING -> APPROVED -> EXECUTING -> COMPLETED/FAILED and invoke Agent."""
-        proposal = self.audit.get_proposal(proposal_id)
+        """Atomically transition PENDING -> APPROVED -> EXECUTING -> COMPLETED/FAILED and invoke Agent."""
+        proposal = await asyncio.to_thread(self.audit.get_proposal, proposal_id)
         if not proposal:
             raise ProposalNotFoundError(f"Proposal '{proposal_id}' not found.")
 
@@ -220,31 +242,73 @@ class RunbookEngine:
                 f"Proposal '{proposal_id}' is in state '{proposal['status']}', expected 'PENDING'."
             )
 
+        # Enforce high_risk / requires_user_approval policy BEFORE transitioning out of PENDING
+        policy = self.config.runbooks.get(proposal["runbook_id"])
+        is_high_risk = bool(proposal.get("high_risk")) or bool(policy and policy.high_risk)
+        req_user_approval = bool(policy and policy.requires_user_approval)
+        if (is_high_risk or req_user_approval) and not user_approved:
+            await asyncio.to_thread(
+                self.audit.log_event,
+                actor=it_approved_by,
+                action="proposal_approval_denied",
+                host_id=proposal["host_id"],
+                tool_or_runbook=proposal["runbook_id"],
+                proposal_id=proposal_id,
+                status="DENIED",
+                details={
+                    "reason": "user_approval_required",
+                    "high_risk": is_high_risk,
+                    "requires_user_approval": req_user_approval,
+                },
+            )
+            raise UserApprovalRequiredError(
+                "Endpoint user approval (user_approved=true) is required for this runbook."
+            )
+
         # Re-validate params before execution (defense in depth)
         validated_params = self.validate_runbook_params(
             proposal["runbook_id"], proposal["params"]
         )
 
-        # PENDING -> APPROVED
-        self.audit.update_proposal(
+        # Atomic PENDING -> APPROVED
+        approved = await asyncio.to_thread(
+            self.audit.update_proposal,
             proposal_id,
             status="APPROVED",
+            expected_status="PENDING",
             it_approved_by=it_approved_by,
             user_approved=user_approved,
         )
-        self.audit.log_event(
+        if approved is None:
+            raise InvalidProposalStateError(
+                f"Proposal '{proposal_id}' could not transition from PENDING (concurrent modification)."
+            )
+
+        await asyncio.to_thread(
+            self.audit.log_event,
             actor=it_approved_by,
             action="proposal_approved",
             host_id=proposal["host_id"],
             tool_or_runbook=proposal["runbook_id"],
             proposal_id=proposal_id,
             status="APPROVED",
-            details={"user_approved": user_approved, "high_risk": proposal["high_risk"]},
+            details={"user_approved": user_approved, "high_risk": is_high_risk},
         )
 
-        # APPROVED -> EXECUTING
-        self.audit.update_proposal(proposal_id, status="EXECUTING")
-        self.audit.log_event(
+        # Atomic APPROVED -> EXECUTING
+        executing = await asyncio.to_thread(
+            self.audit.update_proposal,
+            proposal_id,
+            status="EXECUTING",
+            expected_status="APPROVED",
+        )
+        if executing is None:
+            raise InvalidProposalStateError(
+                f"Proposal '{proposal_id}' could not transition from APPROVED to EXECUTING."
+            )
+
+        await asyncio.to_thread(
+            self.audit.log_event,
             actor=it_approved_by,
             action="proposal_executing",
             host_id=proposal["host_id"],
@@ -262,12 +326,15 @@ class RunbookEngine:
                 require_auth=True,
             )
             redacted_data, redaction_count = redact_data(rpc_result.get("data", {}))
-            updated = self.audit.update_proposal(
+            updated = await asyncio.to_thread(
+                self.audit.update_proposal,
                 proposal_id,
                 status="COMPLETED",
+                expected_status="EXECUTING",
                 result=redacted_data,
             )
-            self.audit.log_event(
+            await asyncio.to_thread(
+                self.audit.log_event,
                 actor=it_approved_by,
                 action="proposal_completed",
                 host_id=proposal["host_id"],
@@ -279,37 +346,53 @@ class RunbookEngine:
             )
             return updated  # type: ignore[return-value]
         except AgentError as exc:
-            err_msg = str(exc)
-            updated = self.audit.update_proposal(
+            if isinstance(exc, HostOfflineError):
+                public_err = "HOST_OFFLINE: Target host is offline."
+            elif isinstance(exc, UnauthorizedHostError):
+                public_err = "HOST_UNAUTHORIZED: Target host has no active authorization session."
+            elif isinstance(exc, AgentTimeoutError):
+                public_err = "AGENT_TIMEOUT: Endpoint RPC timed out."
+            elif isinstance(exc, AgentRPCError):
+                public_err = "AGENT_RPC_ERROR: Endpoint execution failed."
+            else:
+                public_err = "AGENT_ERROR: Endpoint communication failed."
+
+            updated = await asyncio.to_thread(
+                self.audit.update_proposal,
                 proposal_id,
                 status="FAILED",
-                error_message=err_msg,
+                expected_status="EXECUTING",
+                error_message=public_err,
             )
-            self.audit.log_event(
+            await asyncio.to_thread(
+                self.audit.log_event,
                 actor=it_approved_by,
                 action="proposal_failed",
                 host_id=proposal["host_id"],
                 tool_or_runbook=proposal["runbook_id"],
                 proposal_id=proposal_id,
                 status="FAILED",
-                details={"error": err_msg},
+                details={"error_code": public_err.split(":", 1)[0], "raw_error": str(exc)},
             )
             return updated  # type: ignore[return-value]
         except Exception as exc:
-            err_msg = f"Unexpected execution error: {exc}"
-            updated = self.audit.update_proposal(
+            public_err = "INTERNAL_ERROR: Unexpected execution failure."
+            updated = await asyncio.to_thread(
+                self.audit.update_proposal,
                 proposal_id,
                 status="FAILED",
-                error_message=err_msg,
+                expected_status="EXECUTING",
+                error_message=public_err,
             )
-            self.audit.log_event(
+            await asyncio.to_thread(
+                self.audit.log_event,
                 actor=it_approved_by,
                 action="proposal_failed",
                 host_id=proposal["host_id"],
                 tool_or_runbook=proposal["runbook_id"],
                 proposal_id=proposal_id,
                 status="FAILED",
-                details={"error": err_msg},
+                details={"error_code": "INTERNAL_ERROR", "raw_error": str(exc)},
             )
             return updated  # type: ignore[return-value]
 
@@ -320,7 +403,7 @@ class RunbookEngine:
         rejected_by: str,
         reject_reason: str = "",
     ) -> Dict[str, Any]:
-        """Transition PENDING -> REJECTED."""
+        """Atomically transition PENDING -> REJECTED."""
         proposal = self.audit.get_proposal(proposal_id)
         if not proposal:
             raise ProposalNotFoundError(f"Proposal '{proposal_id}' not found.")
@@ -333,9 +416,15 @@ class RunbookEngine:
         updated = self.audit.update_proposal(
             proposal_id,
             status="REJECTED",
+            expected_status="PENDING",
             rejected_by=rejected_by,
             reject_reason=reject_reason,
         )
+        if updated is None:
+            raise InvalidProposalStateError(
+                f"Proposal '{proposal_id}' could not transition from PENDING (concurrent modification)."
+            )
+
         self.audit.log_event(
             actor=rejected_by,
             action="proposal_rejected",
@@ -345,4 +434,4 @@ class RunbookEngine:
             status="REJECTED",
             details={"reject_reason": reject_reason},
         )
-        return updated  # type: ignore[return-value]
+        return updated

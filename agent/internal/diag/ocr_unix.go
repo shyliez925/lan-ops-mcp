@@ -6,7 +6,10 @@ import "runtime"
 
 // CaptureErrorWindowOCR verifies secondary confirmation and returns structured placeholder metadata on Linux.
 func (i *Inspector) CaptureErrorWindowOCR(p CaptureOCRParams) (*CaptureOCRResult, error) {
-	if err := i.checkOCRConfirmation(p); err != nil {
+	if err := i.hasLocalOCRConfirmation(); err != nil {
+		return nil, err
+	}
+	if err := i.consumeLocalOCRConfirmation(); err != nil {
 		return nil, err
 	}
 	return &CaptureOCRResult{

@@ -1,2 +1,2 @@
-httpx>=0.23.0
-pytest>=7.0.0
+httpx==0.23.3
+pytest==9.2.0

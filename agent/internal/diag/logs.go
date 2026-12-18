@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -76,6 +77,13 @@ func (i *Inspector) TailAppLogs(p TailAppLogsParams) (*TailAppLogsResult, error)
 	}, nil
 }
 
+func matchLogFileName(a, b string) bool {
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(a, b)
+	}
+	return a == b
+}
+
 func resolveWhitelistedLogFile(basePath, relFile string) (string, error) {
 	absBase, err := filepath.Abs(basePath)
 	if err != nil {
@@ -96,7 +104,7 @@ func resolveWhitelistedLogFile(basePath, relFile string) (string, error) {
 			if err := validateRelativeSubpath(relFile); err != nil {
 				return "", err
 			}
-			if filepath.Clean(relFile) != filepath.Base(realBase) {
+			if !matchLogFileName(filepath.Clean(relFile), filepath.Base(realBase)) {
 				return "", errors.New("requested file does not match whitelisted log file")
 			}
 		}
@@ -176,10 +184,15 @@ func readLastLines(path string, maxLines int) ([]string, error) {
 	}
 	defer f.Close()
 
+	// Re-verify opened handle is a regular file to reduce TOCTOU exposure.
 	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
+	if !st.Mode().IsRegular() {
+		return nil, errors.New("log target is not a regular file")
+	}
+
 	size := st.Size()
 	if size == 0 {
 		return []string{}, nil

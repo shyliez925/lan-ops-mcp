@@ -2,18 +2,31 @@ package wsclient
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lan-ops-mcp/agent/internal/auth"
 	"lan-ops-mcp/agent/internal/config"
+)
+
+const (
+	defaultMaxConcurrentRPC = 8
+	defaultRPCTimeout       = 30 * time.Second
+	minHealthyConnDuration  = 10 * time.Second
+	initialReconnectBackoff = 1 * time.Second
+	maxReconnectBackoff     = 30 * time.Second
 )
 
 // RPCHandler dispatches validated RPC requests to diag or runbook implementations.
@@ -29,23 +42,23 @@ type RegisterMessage struct {
 	AgentVersion string `json:"agent_version"`
 }
 
-// HeartbeatMessage matches the Hub 30s heartbeat protocol.
+// HeartbeatMessage matches the Hub heartbeat protocol (scrubbed of session credentials).
 type HeartbeatMessage struct {
-	Type         string `json:"type"`
-	HostID       string `json:"host_id"`
-	Authorized   bool   `json:"authorized"`
-	SessionToken string `json:"session_token"`
-	ExpiresAt    string `json:"expires_at"`
+	Type       string `json:"type"`
+	HostID     string `json:"host_id"`
+	Authorized bool   `json:"authorized"`
+	Seq        uint64 `json:"seq"`
 }
 
 // SessionUpdateMessage matches the Hub session grant/revoke notification protocol.
 type SessionUpdateMessage struct {
-	Type         string `json:"type"`
-	HostID       string `json:"host_id"`
-	Action       string `json:"action"` // "grant" | "revoke"
-	SessionToken string `json:"session_token"`
-	ExpiresAt    string `json:"expires_at"`
-	User         string `json:"user"`
+	Type      string `json:"type"`
+	HostID    string `json:"host_id"`
+	Action    string `json:"action"` // "grant" | "revoke"
+	SessionID string `json:"session_id"`
+	ExpiresAt string `json:"expires_at"`
+	User      string `json:"user"`
+	Seq       uint64 `json:"seq"`
 }
 
 // RPCRequest represents an inbound command from Ops-MCP Hub.
@@ -54,7 +67,8 @@ type RPCRequest struct {
 	ReqID        string          `json:"req_id"`
 	Method       string          `json:"method"`
 	Params       json.RawMessage `json:"params"`
-	SessionToken string          `json:"session_token"`
+	SessionID    string          `json:"session_id"`
+	SessionToken string          `json:"session_token,omitempty"` // backward compatibility
 }
 
 // RPCResponse represents the outbound execution result returned to Ops-MCP Hub.
@@ -73,9 +87,12 @@ type Client struct {
 	handler  RPCHandler
 	logger   *log.Logger
 
-	connMu   sync.RWMutex
-	active   *wsConn
-	updateCh chan auth.UpdateEvent
+	connMu     sync.RWMutex
+	active     *wsConn
+	updateCh   chan auth.UpdateEvent
+	seq        uint64
+	rpcSem     chan struct{}
+	rpcTimeout time.Duration
 }
 
 // NewClient constructs a Hub WebSocket client.
@@ -84,13 +101,26 @@ func NewClient(cfg *config.Config, sessions *auth.SessionManager, handler RPCHan
 		logger = log.New(os.Stdout, "[wsclient] ", log.LstdFlags)
 	}
 	c := &Client{
-		cfg:      cfg,
-		sessions: sessions,
-		handler:  handler,
-		logger:   logger,
-		updateCh: make(chan auth.UpdateEvent, 16),
+		cfg:        cfg,
+		sessions:   sessions,
+		handler:    handler,
+		logger:     logger,
+		updateCh:   make(chan auth.UpdateEvent, 16),
+		rpcSem:     make(chan struct{}, defaultMaxConcurrentRPC),
+		rpcTimeout: defaultRPCTimeout,
 	}
 	return c
+}
+
+// SetRPCTimeout overrides the per-RPC execution timeout (intended for unit tests).
+func (c *Client) SetRPCTimeout(d time.Duration) {
+	if d > 0 {
+		c.rpcTimeout = d
+	}
+}
+
+func (c *Client) nextSeq() uint64 {
+	return atomic.AddUint64(&c.seq, 1)
 }
 
 // NotifySessionUpdate queues a local employee grant/revoke event to send to Hub.
@@ -103,7 +133,10 @@ func (c *Client) NotifySessionUpdate(ev auth.UpdateEvent) {
 		case <-c.updateCh:
 		default:
 		}
-		c.updateCh <- ev
+		select {
+		case c.updateCh <- ev:
+		default:
+		}
 	}
 }
 
@@ -134,41 +167,96 @@ func BuildTLSConfig(tlsCfg config.TLSConfig) (*tls.Config, error) {
 	return out, nil
 }
 
-// Run maintains the reverse connection with exponential backoff until ctx is canceled.
+// sanitizeURLForLog strips userinfo (credentials) from a URL before logging.
+func sanitizeURLForLog(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	return u.String()
+}
+
+// jitteredBackoff adds cryptographically random jitter (±25%) to base backoff duration.
+func jitteredBackoff(base time.Duration) time.Duration {
+	if base <= 0 {
+		return initialReconnectBackoff
+	}
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return base
+	}
+	// Map random uint64 into [0.75, 1.25] multiplier.
+	r := float64(binary.BigEndian.Uint64(b[:])%10000) / 10000.0
+	factor := 0.75 + 0.50*r
+	out := time.Duration(float64(base) * factor)
+	if out <= 0 {
+		return base
+	}
+	return out
+}
+
+// Run maintains the reverse connection with jittered exponential backoff until ctx is canceled.
+// Backoff is only reset after a connection survives longer than 10 seconds.
 func (c *Client) Run(ctx context.Context) error {
 	tlsCfg, err := BuildTLSConfig(c.cfg.TLS)
 	if err != nil {
 		return err
 	}
 
-	backoff := 1 * time.Second
-	const maxBackoff = 30 * time.Second
+	backoff := initialReconnectBackoff
+	safeURL := sanitizeURLForLog(c.cfg.HubURL)
 
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 
-		c.logger.Printf("connecting to hub %s ...", c.cfg.HubURL)
-		conn, err := dialRFC6455(ctx, c.cfg.HubURL, tlsCfg)
+		headers := http.Header{}
+		headers.Set("X-Host-Id", c.cfg.HostID)
+		headers.Set("X-Agent-Token", c.cfg.AgentToken)
+
+		c.logger.Printf("connecting to hub %s ...", safeURL)
+		conn, err := dialRFC6455(ctx, c.cfg.HubURL, tlsCfg, headers)
 		if err != nil {
-			c.logger.Printf("hub connect failed: %v (retrying in %s)", err, backoff)
+			wait := jitteredBackoff(backoff)
+			c.logger.Printf("hub connect failed: %v (retrying in %s)", err, wait)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(backoff):
+			case <-time.After(wait):
 			}
 			backoff *= 2
-			if backoff > maxBackoff {
-				backoff = maxBackoff
+			if backoff > maxReconnectBackoff {
+				backoff = maxReconnectBackoff
 			}
 			continue
 		}
 
-		backoff = 1 * time.Second
-		c.logger.Printf("connected to hub %s", c.cfg.HubURL)
+		connStart := time.Now()
+		c.logger.Printf("connected to hub %s", safeURL)
 		if err := c.serveConnection(ctx, conn); err != nil && ctx.Err() == nil {
 			c.logger.Printf("hub connection closed: %v", err)
+		}
+
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		if time.Since(connStart) >= minHealthyConnDuration {
+			backoff = initialReconnectBackoff
+		} else {
+			wait := jitteredBackoff(backoff)
+			c.logger.Printf("hub connection short-lived (%s < %s), backing off %s", time.Since(connStart).Round(time.Millisecond), minHealthyConnDuration, wait)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(wait):
+			}
+			backoff *= 2
+			if backoff > maxReconnectBackoff {
+				backoff = maxReconnectBackoff
+			}
 		}
 	}
 }
@@ -200,16 +288,34 @@ func (c *Client) serveConnection(ctx context.Context, conn *wsConn) error {
 		return fmt.Errorf("send register: %w", err)
 	}
 
-	// If already authorized (e.g. --auto-authorize), immediately sync current session
-	if snap := c.sessions.Status(); snap.Authorized {
-		_ = c.sendJSON(conn, SessionUpdateMessage{
-			Type:         "session_update",
-			HostID:       c.cfg.HostID,
-			Action:       "grant",
-			SessionToken: snap.SessionToken,
-			ExpiresAt:    snap.ExpiresAtRFC3339(),
-			User:         snap.User,
-		})
+	// Drain stale pre-reconnect update events before sending authoritative full-state sync.
+	for {
+		select {
+		case <-c.updateCh:
+		default:
+			goto drained
+		}
+	}
+drained:
+
+	// Full-state session sync on every connect/reconnect to prevent missed grant/revoke events.
+	snap := c.sessions.Status()
+	syncMsg := SessionUpdateMessage{
+		Type:      "session_update",
+		HostID:    c.cfg.HostID,
+		Action:    "revoke",
+		SessionID: "",
+		ExpiresAt: "",
+		User:      snap.User,
+		Seq:       c.nextSeq(),
+	}
+	if snap.Authorized {
+		syncMsg.Action = "grant"
+		syncMsg.SessionID = snap.SessionToken
+		syncMsg.ExpiresAt = snap.ExpiresAtRFC3339()
+	}
+	if err := c.sendJSON(conn, syncMsg); err != nil {
+		return fmt.Errorf("send initial session_update: %w", err)
 	}
 
 	connCtx, cancel := context.WithCancel(ctx)
@@ -232,11 +338,10 @@ func (c *Client) serveConnection(ctx context.Context, conn *wsConn) error {
 			case <-ticker.C:
 				snap := c.sessions.Status()
 				hb := HeartbeatMessage{
-					Type:         "heartbeat",
-					HostID:       c.cfg.HostID,
-					Authorized:   snap.Authorized,
-					SessionToken: snap.SessionToken,
-					ExpiresAt:    snap.ExpiresAtRFC3339(),
+					Type:       "heartbeat",
+					HostID:     c.cfg.HostID,
+					Authorized: snap.Authorized,
+					Seq:        c.nextSeq(),
 				}
 				if err := c.sendJSON(conn, hb); err != nil {
 					select {
@@ -252,12 +357,13 @@ func (c *Client) serveConnection(ctx context.Context, conn *wsConn) error {
 					expires = ev.ExpiresAt.UTC().Format(time.RFC3339)
 				}
 				msg := SessionUpdateMessage{
-					Type:         "session_update",
-					HostID:       c.cfg.HostID,
-					Action:       ev.Action,
-					SessionToken: ev.SessionToken,
-					ExpiresAt:    expires,
-					User:         ev.User,
+					Type:      "session_update",
+					HostID:    c.cfg.HostID,
+					Action:    ev.Action,
+					SessionID: ev.SessionToken,
+					ExpiresAt: expires,
+					User:      ev.User,
+					Seq:       c.nextSeq(),
 				}
 				if err := c.sendJSON(conn, msg); err != nil {
 					select {
@@ -300,14 +406,43 @@ func (c *Client) serveConnection(ctx context.Context, conn *wsConn) error {
 			if err := json.Unmarshal(raw, &req); err != nil {
 				continue
 			}
-			go c.handleRPC(conn, req)
+			select {
+			case c.rpcSem <- struct{}{}:
+				go c.handleRPC(connCtx, conn, req)
+			default:
+				_ = c.sendJSON(conn, RPCResponse{
+					Type:  "rpc_response",
+					ReqID: req.ReqID,
+					OK:    false,
+					Error: "rpc_concurrency_limit_exceeded",
+				})
+			}
 		}
 	}
 }
 
-func (c *Client) handleRPC(conn *wsConn, req RPCRequest) {
-	// Strict local session_token check before dispatching any diagnostic or remediation action
-	if !c.sessions.Validate(req.SessionToken) {
+func (c *Client) handleRPC(connCtx context.Context, conn *wsConn, req RPCRequest) {
+	defer func() {
+		<-c.rpcSem
+	}()
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Printf("panic recovered in handleRPC (req_id=%s method=%s): %v", req.ReqID, req.Method, r)
+			_ = c.sendJSON(conn, RPCResponse{
+				Type:  "rpc_response",
+				ReqID: req.ReqID,
+				OK:    false,
+				Error: fmt.Sprintf("internal_panic: %v", r),
+			})
+		}
+	}()
+
+	// Strict local session_id check (backward-compatible with session_token) via constant-time compare
+	sessionID := req.SessionID
+	if sessionID == "" {
+		sessionID = req.SessionToken
+	}
+	if !c.sessions.Validate(sessionID) {
 		_ = c.sendJSON(conn, RPCResponse{
 			Type:  "rpc_response",
 			ReqID: req.ReqID,
@@ -327,23 +462,66 @@ func (c *Client) handleRPC(conn *wsConn, req RPCRequest) {
 		return
 	}
 
-	data, err := c.handler(req.Method, req.Params)
-	if err != nil {
+	rpcCtx, cancel := context.WithTimeout(connCtx, c.rpcTimeout)
+	defer cancel()
+
+	type rpcResult struct {
+		data     interface{}
+		err      error
+		panicked interface{}
+	}
+	resCh := make(chan rpcResult, 1)
+
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				resCh <- rpcResult{panicked: r}
+			}
+		}()
+		data, err := c.handler(req.Method, req.Params)
+		resCh <- rpcResult{data: data, err: err}
+	}()
+
+	select {
+	case <-rpcCtx.Done():
+		errMsg := "rpc_timeout"
+		if connCtx.Err() != nil {
+			errMsg = "rpc_canceled"
+		}
 		_ = c.sendJSON(conn, RPCResponse{
 			Type:  "rpc_response",
 			ReqID: req.ReqID,
 			OK:    false,
-			Error: err.Error(),
+			Error: errMsg,
 		})
 		return
+	case res := <-resCh:
+		if res.panicked != nil {
+			c.logger.Printf("panic recovered in rpc handler (req_id=%s method=%s): %v", req.ReqID, req.Method, res.panicked)
+			_ = c.sendJSON(conn, RPCResponse{
+				Type:  "rpc_response",
+				ReqID: req.ReqID,
+				OK:    false,
+				Error: fmt.Sprintf("internal_panic: %v", res.panicked),
+			})
+			return
+		}
+		if res.err != nil {
+			_ = c.sendJSON(conn, RPCResponse{
+				Type:  "rpc_response",
+				ReqID: req.ReqID,
+				OK:    false,
+				Error: res.err.Error(),
+			})
+			return
+		}
+		_ = c.sendJSON(conn, RPCResponse{
+			Type:  "rpc_response",
+			ReqID: req.ReqID,
+			OK:    true,
+			Data:  res.data,
+		})
 	}
-
-	_ = c.sendJSON(conn, RPCResponse{
-		Type:  "rpc_response",
-		ReqID: req.ReqID,
-		OK:    true,
-		Data:  data,
-	})
 }
 
 func (c *Client) sendJSON(conn *wsConn, v interface{}) error {

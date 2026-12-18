@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hmac
 import secrets
 import uuid
 from dataclasses import dataclass, field
@@ -17,6 +19,8 @@ try:
 except ImportError:
     from audit import AuditStore, parse_iso_datetime, utc_now_iso
     from config import HubConfig
+
+MAX_SESSION_MINUTES = 240
 
 
 class AgentError(Exception):
@@ -53,12 +57,13 @@ class ConnectedAgent:
     last_heartbeat: str = field(default_factory=utc_now_iso)
     authorized: bool = False
     session_token: Optional[str] = None
+    session_id: Optional[str] = None
     expires_at: Optional[str] = None
     session_user: Optional[str] = None
     session_source: Optional[str] = None
 
     def is_currently_authorized(self) -> bool:
-        if not self.authorized or not self.session_token or not self.expires_at:
+        if not self.authorized or not self.session_id or not self.expires_at:
             return False
         try:
             exp = parse_iso_datetime(self.expires_at)
@@ -66,10 +71,13 @@ class ConnectedAgent:
             return False
         if exp <= datetime.now(timezone.utc):
             self.authorized = False
+            self.session_token = None
+            self.session_id = None
             return False
         return True
 
     def to_public_dict(self) -> Dict[str, Any]:
+        """Return public host status without exposing plaintext session_token."""
         active = self.is_currently_authorized()
         return {
             "host_id": self.host_id,
@@ -79,11 +87,54 @@ class ConnectedAgent:
             "agent_version": self.agent_version,
             "online": True,
             "authorized": active,
+            "session_id": self.session_id if active else None,
             "session_user": self.session_user if active else None,
             "expires_at": self.expires_at if active else None,
             "connected_at": self.connected_at,
             "last_heartbeat": self.last_heartbeat,
         }
+
+
+def _extract_ws_agent_token(websocket: WebSocket) -> Optional[str]:
+    direct = websocket.headers.get("x-agent-token")
+    if direct and direct.strip():
+        return direct.strip()
+    auth = websocket.headers.get("authorization")
+    if auth:
+        parts = auth.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+    return None
+
+
+def _extract_mtls_client_cn(websocket: WebSocket) -> Optional[str]:
+    """Extract client certificate CN from ASGI scope/TLS extension when mTLS is active."""
+    scope = websocket.scope
+    # Standard ASGI TLS extension (uvicorn / hypercorn)
+    tls_ext = scope.get("extensions", {}).get("tls")
+    if isinstance(tls_ext, dict):
+        client_cert_name = tls_ext.get("client_cert_name")
+        if isinstance(client_cert_name, str) and client_cert_name:
+            for part in client_cert_name.split(","):
+                part = part.strip()
+                if part.upper().startswith("CN="):
+                    return part[3:].strip()
+
+    # Optional explicit scope override (reverse proxy / unit testing)
+    explicit_cn = scope.get("client_cert_cn")
+    if isinstance(explicit_cn, str) and explicit_cn.strip():
+        return explicit_cn.strip()
+
+    # Fallback: inspect transport SSL peercert if present
+    transport = scope.get("transport")
+    if transport is not None and hasattr(transport, "get_extra_info"):
+        peercert = transport.get_extra_info("peercert")
+        if isinstance(peercert, dict):
+            for rdn in peercert.get("subject", ()):
+                for attr_name, attr_val in rdn:
+                    if attr_name == "commonName" and isinstance(attr_val, str):
+                        return attr_val.strip()
+    return None
 
 
 class AgentManager:
@@ -96,6 +147,7 @@ class AgentManager:
         self._pending_rpcs: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
         self._rpc_host_map: Dict[str, str] = {}
         self._send_locks: Dict[str, asyncio.Lock] = {}
+        self._cleanup_task: Optional[asyncio.Task[None]] = None
 
     def get_agent(self, host_id: str) -> Optional[ConnectedAgent]:
         return self._agents.get(host_id)
@@ -116,6 +168,56 @@ class AgentManager:
             return False
         return agent.is_currently_authorized()
 
+    def start_cleanup_loop(self) -> None:
+        """Start background task that evicts agents exceeding heartbeat_timeout_seconds."""
+        if self._cleanup_task is not None and not self._cleanup_task.done():
+            return
+        self._cleanup_task = asyncio.create_task(self._cleanup_loop())
+
+    async def stop_cleanup_loop(self) -> None:
+        """Stop the background heartbeat timeout cleanup task."""
+        if self._cleanup_task is not None:
+            self._cleanup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._cleanup_task
+            self._cleanup_task = None
+
+    async def _cleanup_loop(self) -> None:
+        interval = max(0.5, min(self.config.heartbeat_timeout_seconds / 2.0, 30.0))
+        while True:
+            await asyncio.sleep(interval)
+            await self.cleanup_stale_agents()
+
+    async def cleanup_stale_agents(self) -> List[str]:
+        """Evict connected agents whose last_heartbeat exceeded heartbeat_timeout_seconds."""
+        now = datetime.now(timezone.utc)
+        timeout_delta = timedelta(seconds=self.config.heartbeat_timeout_seconds)
+        evicted: List[str] = []
+
+        for host_id, agent in list(self._agents.items()):
+            try:
+                last_hb = parse_iso_datetime(agent.last_heartbeat)
+            except Exception:
+                last_hb = datetime.fromtimestamp(0, tz=timezone.utc)
+            if now - last_hb > timeout_delta:
+                current = self._agents.get(host_id)
+                if current is agent:
+                    del self._agents[host_id]
+                    self._send_locks.pop(host_id, None)
+                    self._fail_pending_rpcs(host_id, "Agent heartbeat timed out")
+                    evicted.append(host_id)
+                    with contextlib.suppress(Exception):
+                        await agent.websocket.close(code=1001, reason="Heartbeat timeout")
+                    await asyncio.to_thread(
+                        self.audit.log_event,
+                        actor=f"agent:{host_id}",
+                        action="agent_heartbeat_timeout",
+                        host_id=host_id,
+                        status="TIMEOUT",
+                        details={"last_heartbeat": agent.last_heartbeat},
+                    )
+        return evicted
+
     def demo_authorize(
         self,
         host_id: str,
@@ -124,10 +226,18 @@ class AgentManager:
         user: str = "demo-user",
         actor: str = "it_console",
     ) -> Dict[str, Any]:
-        """Grant a temporary authorization session for demo/testing without a tray UI."""
+        """Grant a temporary authorization session for an online host in dev_mode."""
+        agent = self._agents.get(host_id)
+        if agent is None:
+            raise HostOfflineError(
+                f"Host '{host_id}' is offline and cannot be pre-authorized."
+            )
+
         duration = minutes or self.config.demo_authorize_minutes
+        duration = max(1, min(int(duration), MAX_SESSION_MINUTES))
         expires_at = (datetime.now(timezone.utc) + timedelta(minutes=duration)).isoformat()
         session_token = f"demo-{secrets.token_urlsafe(24)}"
+        session_id = f"sess-{secrets.token_hex(12)}"
 
         record = self.audit.record_session_grant(
             host_id=host_id,
@@ -137,13 +247,12 @@ class AgentManager:
             source="demo_api",
         )
 
-        agent = self._agents.get(host_id)
-        if agent is not None:
-            agent.authorized = True
-            agent.session_token = session_token
-            agent.expires_at = expires_at
-            agent.session_user = user
-            agent.session_source = "demo_api"
+        agent.authorized = True
+        agent.session_token = session_token
+        agent.session_id = session_id
+        agent.expires_at = expires_at
+        agent.session_user = user
+        agent.session_source = "demo_api"
 
         self.audit.log_event(
             actor=actor,
@@ -154,13 +263,55 @@ class AgentManager:
                 "user": user,
                 "duration_minutes": duration,
                 "expires_at": expires_at,
-                "host_online": agent is not None,
+                "session_id": session_id,
             },
         )
-        return record
+        # Never return plaintext session_token
+        return {
+            "session_id": session_id,
+            "host_id": record["host_id"],
+            "user_name": record["user_name"],
+            "status": record["status"],
+            "granted_at": record["granted_at"],
+            "expires_at": record["expires_at"],
+            "source": record["source"],
+        }
+
+    def _authenticate_websocket(self, websocket: WebSocket) -> Optional[str]:
+        """Authenticate WebSocket handshake via per-host token or mTLS client cert CN."""
+        host_id = (websocket.headers.get("x-host-id") or "").strip()
+        if not host_id:
+            return None
+
+        # Option 1: mTLS client certificate CN must match X-Host-Id
+        if self.config.mtls_enabled:
+            cert_cn = _extract_mtls_client_cn(websocket)
+            if cert_cn and hmac.compare_digest(cert_cn, host_id):
+                return host_id
+
+        # Option 2: X-Agent-Token or Authorization: Bearer token verified in constant time
+        token = _extract_ws_agent_token(websocket)
+        if token and self.config.verify_agent_token(host_id, token):
+            return host_id
+
+        return None
 
     async def handle_websocket(self, websocket: WebSocket) -> None:
-        """Accept and serve a reverse WebSocket connection from an endpoint Agent."""
+        """Authenticate, accept, and serve a reverse WebSocket connection from an endpoint Agent."""
+        bound_host_id = self._authenticate_websocket(websocket)
+        if not bound_host_id:
+            attempted_host = (websocket.headers.get("x-host-id") or "").strip() or None
+            await asyncio.to_thread(
+                self.audit.log_event,
+                actor=f"agent:{attempted_host or 'unknown'}",
+                action="agent_auth_failed",
+                host_id=attempted_host,
+                status="DENIED",
+                details={"reason": "invalid_or_missing_credentials"},
+            )
+            await websocket.close(code=1008, reason="Authentication failed")
+            return
+
         await websocket.accept()
         registered_host_id: Optional[str] = None
         try:
@@ -172,13 +323,17 @@ class AgentManager:
 
                 msg_type = msg.get("type")
                 if msg_type == "register":
-                    registered_host_id = await self._handle_register(websocket, msg)
+                    registered_host_id = await self._handle_register(
+                        websocket, msg, bound_host_id, registered_host_id
+                    )
                 elif msg_type == "heartbeat":
-                    await self._handle_heartbeat(websocket, msg, registered_host_id)
+                    await self._handle_heartbeat(websocket, msg, bound_host_id, registered_host_id)
                 elif msg_type == "session_update":
-                    await self._handle_session_update(websocket, msg, registered_host_id)
+                    await self._handle_session_update(
+                        websocket, msg, bound_host_id, registered_host_id
+                    )
                 elif msg_type == "rpc_response":
-                    self._handle_rpc_response(msg)
+                    self._handle_rpc_response(msg, bound_host_id)
                 else:
                     await websocket.send_json(
                         {"type": "error", "error": f"Unknown message type: {msg_type}"}
@@ -192,44 +347,98 @@ class AgentManager:
                     del self._agents[registered_host_id]
                     self._send_locks.pop(registered_host_id, None)
                     self._fail_pending_rpcs(registered_host_id, "Agent disconnected")
-                    self.audit.log_event(
+                    await asyncio.to_thread(
+                        self.audit.log_event,
                         actor=f"agent:{registered_host_id}",
                         action="agent_disconnect",
                         host_id=registered_host_id,
                         status="OK",
                     )
 
-    async def _handle_register(self, websocket: WebSocket, msg: Dict[str, Any]) -> str:
+    async def _handle_register(
+        self,
+        websocket: WebSocket,
+        msg: Dict[str, Any],
+        bound_host_id: str,
+        registered_host_id: Optional[str],
+    ) -> Optional[str]:
         host_id = str(msg.get("host_id") or "").strip()
         if not host_id:
-            await websocket.send_json({"type": "register_ack", "ok": False, "error": "Missing host_id"})
-            return ""
+            await websocket.send_json(
+                {"type": "register_ack", "ok": False, "error": "Missing host_id"}
+            )
+            return registered_host_id
 
+        # Enforce strict identity binding: cannot register any host_id other than bound_host_id
+        if not hmac.compare_digest(host_id, bound_host_id):
+            await asyncio.to_thread(
+                self.audit.log_event,
+                actor=f"agent:{bound_host_id}",
+                action="agent_impersonation_blocked",
+                host_id=host_id,
+                status="DENIED",
+                details={"bound_host_id": bound_host_id, "attempted_host_id": host_id, "msg_type": "register"},
+            )
+            await websocket.send_json(
+                {
+                    "type": "register_ack",
+                    "ok": False,
+                    "error": "host_id mismatch with authenticated identity",
+                }
+            )
+            return registered_host_id
+
+        # Prevent registering a second host_id on the same connection
+        if registered_host_id is not None:
+            if not hmac.compare_digest(host_id, registered_host_id):
+                await websocket.send_json(
+                    {
+                        "type": "register_ack",
+                        "ok": False,
+                        "error": "Connection already bound to a different host_id",
+                    }
+                )
+                return registered_host_id
+            # Re-registering same bound_host_id on the same connection: update metadata in-place
+            existing = self._agents.get(bound_host_id)
+            if existing is not None and existing.websocket is websocket:
+                existing.hostname = str(msg.get("hostname") or bound_host_id)
+                existing.dept = str(msg.get("dept") or existing.dept)
+                existing.os = str(msg.get("os") or existing.os)
+                existing.agent_version = str(msg.get("agent_version") or existing.agent_version)
+                existing.last_heartbeat = utc_now_iso()
+                await websocket.send_json(
+                    {"type": "register_ack", "ok": True, "host_id": bound_host_id}
+                )
+                return bound_host_id
+
+        # If a previous connection for the same authenticated host_id exists, fail its pending RPCs
+        previous = self._agents.get(bound_host_id)
+        if previous is not None and previous.websocket is not websocket:
+            self._fail_pending_rpcs(bound_host_id, "Agent reconnected")
+
+        # Never auto-restore historical active sessions from DB; start unauthorized until explicit session_update
         agent = ConnectedAgent(
-            host_id=host_id,
-            hostname=str(msg.get("hostname") or host_id),
+            host_id=bound_host_id,
+            hostname=str(msg.get("hostname") or bound_host_id),
             dept=str(msg.get("dept") or "unknown"),
             os=str(msg.get("os") or "unknown"),
             agent_version=str(msg.get("agent_version") or "0.0.0"),
             websocket=websocket,
+            authorized=False,
+            session_token=None,
+            session_id=None,
+            expires_at=None,
         )
 
-        # Restore any active non-expired session persisted in SQLite
-        active_sess = self.audit.get_active_session(host_id)
-        if active_sess:
-            agent.authorized = True
-            agent.session_token = active_sess["session_token"]
-            agent.expires_at = active_sess["expires_at"]
-            agent.session_user = active_sess.get("user_name")
-            agent.session_source = active_sess.get("source")
+        self._agents[bound_host_id] = agent
+        self._send_locks[bound_host_id] = asyncio.Lock()
 
-        self._agents[host_id] = agent
-        self._send_locks[host_id] = asyncio.Lock()
-
-        self.audit.log_event(
-            actor=f"agent:{host_id}",
+        await asyncio.to_thread(
+            self.audit.log_event,
+            actor=f"agent:{bound_host_id}",
             action="agent_register",
-            host_id=host_id,
+            host_id=bound_host_id,
             status="OK",
             details={
                 "hostname": agent.hostname,
@@ -238,60 +447,83 @@ class AgentManager:
                 "agent_version": agent.agent_version,
             },
         )
-        await websocket.send_json({"type": "register_ack", "ok": True, "host_id": host_id})
-        return host_id
+        await websocket.send_json({"type": "register_ack", "ok": True, "host_id": bound_host_id})
+        return bound_host_id
 
     async def _handle_heartbeat(
         self,
         websocket: WebSocket,
         msg: Dict[str, Any],
+        bound_host_id: str,
         registered_host_id: Optional[str],
     ) -> None:
-        host_id = str(msg.get("host_id") or registered_host_id or "").strip()
-        agent = self._agents.get(host_id)
-        if not agent:
+        raw_host_id = msg.get("host_id")
+        host_id = str(raw_host_id).strip() if raw_host_id is not None else bound_host_id
+        if not hmac.compare_digest(host_id, bound_host_id):
+            await asyncio.to_thread(
+                self.audit.log_event,
+                actor=f"agent:{bound_host_id}",
+                action="agent_impersonation_blocked",
+                host_id=host_id,
+                status="DENIED",
+                details={"bound_host_id": bound_host_id, "attempted_host_id": host_id, "msg_type": "heartbeat"},
+            )
+            await websocket.send_json(
+                {"type": "heartbeat_ack", "ok": False, "error": "host_id mismatch"}
+            )
+            return
+
+        agent = self._agents.get(bound_host_id)
+        if not registered_host_id or not agent or agent.websocket is not websocket:
             await websocket.send_json(
                 {"type": "heartbeat_ack", "ok": False, "error": "Agent not registered"}
             )
             return
 
+        # Heartbeat ONLY refreshes last_heartbeat and online liveness; never overwrites auth state
         agent.last_heartbeat = utc_now_iso()
-        if "authorized" in msg:
-            hb_auth = bool(msg.get("authorized"))
-            hb_token = msg.get("session_token")
-            hb_expires = msg.get("expires_at")
-            if hb_auth and hb_token and hb_expires:
-                agent.authorized = True
-                agent.session_token = str(hb_token)
-                agent.expires_at = str(hb_expires)
-                agent.session_source = agent.session_source or "agent_tray"
-                self.audit.record_session_grant(
-                    host_id=host_id,
-                    session_token=str(hb_token),
-                    expires_at=str(hb_expires),
-                    user_name=agent.session_user,
-                    source=agent.session_source,
-                )
-            elif not hb_auth and agent.session_source != "demo_api":
-                agent.authorized = False
-                agent.session_token = None
-                agent.expires_at = None
-
-        await websocket.send_json({"type": "heartbeat_ack", "ok": True, "host_id": host_id})
+        await websocket.send_json({"type": "heartbeat_ack", "ok": True, "host_id": bound_host_id})
 
     async def _handle_session_update(
         self,
         websocket: WebSocket,
         msg: Dict[str, Any],
+        bound_host_id: str,
         registered_host_id: Optional[str],
     ) -> None:
-        host_id = str(msg.get("host_id") or registered_host_id or "").strip()
+        raw_host_id = msg.get("host_id")
+        host_id = str(raw_host_id).strip() if raw_host_id is not None else bound_host_id
+        if not hmac.compare_digest(host_id, bound_host_id):
+            await asyncio.to_thread(
+                self.audit.log_event,
+                actor=f"agent:{bound_host_id}",
+                action="agent_impersonation_blocked",
+                host_id=host_id,
+                status="DENIED",
+                details={
+                    "bound_host_id": bound_host_id,
+                    "attempted_host_id": host_id,
+                    "msg_type": "session_update",
+                },
+            )
+            await websocket.send_json(
+                {"type": "session_update_ack", "ok": False, "error": "host_id mismatch"}
+            )
+            return
+
+        agent = self._agents.get(bound_host_id)
+        if not registered_host_id or not agent or agent.websocket is not websocket:
+            await websocket.send_json(
+                {"type": "session_update_ack", "ok": False, "error": "Agent not registered"}
+            )
+            return
+
         action = str(msg.get("action") or "").strip().lower()
-        session_token = msg.get("session_token")
+        incoming_session_id = msg.get("session_id")
+        session_token = incoming_session_id or msg.get("session_token")
         expires_at = msg.get("expires_at")
         user_name = msg.get("user")
 
-        agent = self._agents.get(host_id)
         if action == "grant":
             if not session_token or not expires_at:
                 await websocket.send_json(
@@ -302,42 +534,85 @@ class AgentManager:
                     }
                 )
                 return
-            self.audit.record_session_grant(
-                host_id=host_id,
+            try:
+                parsed_exp = parse_iso_datetime(str(expires_at))
+            except Exception:
+                await websocket.send_json(
+                    {
+                        "type": "session_update_ack",
+                        "ok": False,
+                        "error": "Invalid expires_at timestamp",
+                    }
+                )
+                return
+
+            now = datetime.now(timezone.utc)
+            if parsed_exp <= now:
+                await websocket.send_json(
+                    {
+                        "type": "session_update_ack",
+                        "ok": False,
+                        "error": "expires_at must be in the future",
+                    }
+                )
+                return
+
+            # Clamp expires_at server-side to at most 240 minutes
+            max_exp = now + timedelta(minutes=MAX_SESSION_MINUTES)
+            clamped_exp = min(parsed_exp, max_exp)
+            clamped_exp_iso = clamped_exp.isoformat()
+            session_id = str(incoming_session_id).strip() if incoming_session_id else f"sess-{secrets.token_hex(12)}"
+
+            await asyncio.to_thread(
+                self.audit.record_session_grant,
+                host_id=bound_host_id,
                 session_token=str(session_token),
-                expires_at=str(expires_at),
+                expires_at=clamped_exp_iso,
                 user_name=str(user_name) if user_name else None,
                 source="agent_tray",
             )
-            if agent:
-                agent.authorized = True
-                agent.session_token = str(session_token)
-                agent.expires_at = str(expires_at)
-                agent.session_user = str(user_name) if user_name else None
-                agent.session_source = "agent_tray"
-            self.audit.log_event(
+            agent.authorized = True
+            agent.session_token = str(session_token)
+            agent.session_id = session_id
+            agent.expires_at = clamped_exp_iso
+            agent.session_user = str(user_name) if user_name else None
+            agent.session_source = "agent_tray"
+
+            await asyncio.to_thread(
+                self.audit.log_event,
                 actor=f"user:{user_name or 'endpoint_user'}",
                 action="session_grant",
-                host_id=host_id,
+                host_id=bound_host_id,
                 status="OK",
-                details={"expires_at": str(expires_at)},
+                details={"expires_at": clamped_exp_iso, "session_id": session_id},
             )
-            await websocket.send_json({"type": "session_update_ack", "ok": True, "action": "grant"})
+            await websocket.send_json(
+                {
+                    "type": "session_update_ack",
+                    "ok": True,
+                    "action": "grant",
+                    "session_id": session_id,
+                    "expires_at": clamped_exp_iso,
+                }
+            )
         elif action == "revoke":
-            self.audit.record_session_revoke(
-                host_id=host_id,
+            await asyncio.to_thread(
+                self.audit.record_session_revoke,
+                host_id=bound_host_id,
                 session_token=str(session_token) if session_token else None,
             )
-            if agent:
-                agent.authorized = False
-                agent.session_token = None
-                agent.expires_at = None
-                agent.session_user = None
-                agent.session_source = None
-            self.audit.log_event(
+            agent.authorized = False
+            agent.session_token = None
+            agent.session_id = None
+            agent.expires_at = None
+            agent.session_user = None
+            agent.session_source = None
+
+            await asyncio.to_thread(
+                self.audit.log_event,
                 actor=f"user:{user_name or 'endpoint_user'}",
                 action="session_revoke",
-                host_id=host_id,
+                host_id=bound_host_id,
                 status="OK",
             )
             await websocket.send_json({"type": "session_update_ack", "ok": True, "action": "revoke"})
@@ -350,8 +625,11 @@ class AgentManager:
                 }
             )
 
-    def _handle_rpc_response(self, msg: Dict[str, Any]) -> None:
+    def _handle_rpc_response(self, msg: Dict[str, Any], bound_host_id: str) -> None:
         req_id = str(msg.get("req_id") or "")
+        expected_host = self._rpc_host_map.get(req_id)
+        if expected_host is None or not hmac.compare_digest(expected_host, bound_host_id):
+            return
         fut = self._pending_rpcs.get(req_id)
         if fut is not None and not fut.done():
             fut.set_result(msg)
@@ -388,12 +666,13 @@ class AgentManager:
         self._pending_rpcs[req_id] = fut
         self._rpc_host_map[req_id] = host_id
 
+        # Pass non-sensitive session_id instead of plaintext session_token
         payload = {
             "type": "rpc_request",
             "req_id": req_id,
             "method": method,
             "params": params or {},
-            "session_token": agent.session_token,
+            "session_id": agent.session_id,
         }
 
         lock = self._send_locks.setdefault(host_id, asyncio.Lock())

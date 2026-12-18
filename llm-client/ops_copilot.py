@@ -7,7 +7,7 @@ LAN-Ops MCP 本地私有大模型桥接客户端 (Ops Copilot)
 2. 实现多轮 ReAct / Function Calling 排障循环：
    运维提问 -> 本地模型决策 -> 自动执行只读诊断 MCP 工具 -> 回填 <UNTRUSTED_ENDPOINT_DATA> 结果
    -> 如需修复则调用 propose_* 生成白名单提案，并提示管理员前往控制台人工审批，绝不越权执行。
-3. 内置 --dry-run 离线自检模式，无需外部推理服务或 Hub 即可验证全链路。
+3. 支持 Hub API Key (X-API-Key) 与 mTLS 双向证书认证、幂等请求有限指数退避重试，以及 --dry-run 离线自检模式。
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import json
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -24,6 +25,15 @@ import httpx
 
 UNTRUSTED_OPEN_TAG = "<UNTRUSTED_ENDPOINT_DATA>"
 UNTRUSTED_CLOSE_TAG = "</UNTRUSTED_ENDPOINT_DATA>"
+ESCAPED_UNTRUSTED_OPEN = "[ESCAPED_UNTRUSTED_OPEN]"
+ESCAPED_UNTRUSTED_CLOSE = "[ESCAPED_UNTRUSTED_CLOSE]"
+
+_UNTRUSTED_OPEN_RE = re.compile(r"<\s*UNTRUSTED_ENDPOINT_DATA(?:\s[^>]*)?>", re.IGNORECASE)
+_UNTRUSTED_CLOSE_RE = re.compile(r"<\s*/\s*UNTRUSTED_ENDPOINT_DATA\s*>", re.IGNORECASE)
+
+RETRYABLE_STATUS_CODES = frozenset({502, 503, 504})
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_RETRY_BACKOFF = 0.5
 
 DEFAULT_SYSTEM_PROMPT = """你是企业局域网私有大模型 AI 运维助手（LAN-Ops Copilot），服务于内网 IT 运维团队。
 你必须严格遵守以下安全与工作准则：
@@ -84,11 +94,48 @@ class LLMClientProtocol(Protocol):
 
 
 def wrap_untrusted_endpoint_data(content: str) -> str:
-    """确保终端数据被安全边界标签包裹，且不重复嵌套。"""
+    """
+    中性化转义内容中任意大小写/属性变体的 <UNTRUSTED_ENDPOINT_DATA...> 与 </UNTRUSTED_ENDPOINT_DATA> 标签，
+    再统一进行单层安全边界包裹，防止单标签或双标签提示词注入逃逸。
+    """
     text = content.strip()
-    if UNTRUSTED_OPEN_TAG in text and UNTRUSTED_CLOSE_TAG in text:
-        return text
-    return f"{UNTRUSTED_OPEN_TAG}\n{text}\n{UNTRUSTED_CLOSE_TAG}"
+    sanitized = _UNTRUSTED_OPEN_RE.sub(ESCAPED_UNTRUSTED_OPEN, text)
+    sanitized = _UNTRUSTED_CLOSE_RE.sub(ESCAPED_UNTRUSTED_CLOSE, sanitized)
+    return f"{UNTRUSTED_OPEN_TAG}\n{sanitized}\n{UNTRUSTED_CLOSE_TAG}"
+
+
+def _post_with_retry(
+    client: httpx.Client,
+    url: str,
+    *,
+    json_payload: dict[str, Any],
+    headers: dict[str, str],
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    backoff_base: float = DEFAULT_RETRY_BACKOFF,
+) -> httpx.Response:
+    """
+    对幂等 HTTP POST 请求执行有限指数退避重试（仅针对 502/503/504 与瞬时网络/超时异常）。
+    max_retries 表示除首次请求外最多重试的次数。
+    """
+    retries = max(0, int(max_retries))
+    for attempt in range(retries + 1):
+        try:
+            resp = client.post(url, json=json_payload, headers=headers)
+            if resp.status_code in RETRYABLE_STATUS_CODES and attempt < retries:
+                delay = backoff_base * (2**attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            resp.raise_for_status()
+            return resp
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.NetworkError):
+            if attempt < retries:
+                delay = backoff_base * (2**attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            raise
+    raise RuntimeError("HTTP POST request exhausted all retry attempts")
 
 
 def mcp_tools_to_openai_tools(mcp_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -124,7 +171,6 @@ def mcp_tools_to_openai_tools(mcp_tools: list[dict[str, Any]]) -> list[dict[str,
 
 def extract_proposal_id(text: str) -> str | None:
     """从 propose_* 工具返回文本（JSON 或纯文本）中提取 proposal_id。"""
-    # 尝试解析 JSON（兼容剥离 <UNTRUSTED_ENDPOINT_DATA> 标签）
     cleaned = (
         text.replace(UNTRUSTED_OPEN_TAG, "")
         .replace(UNTRUSTED_CLOSE_TAG, "")
@@ -146,23 +192,52 @@ def extract_proposal_id(text: str) -> str | None:
 
 
 class HubMCPClient:
-    """通过 HTTP POST /mcp (JSON-RPC 2.0) 与 LAN-Ops Hub 通信。"""
+    """通过 HTTP/HTTPS (可选 mTLS + X-API-Key) POST /mcp (JSON-RPC 2.0) 与 LAN-Ops Hub 通信。"""
 
     def __init__(
         self,
         hub_url: str = "http://127.0.0.1:8000",
         timeout: float = 30.0,
         headers: dict[str, str] | None = None,
+        api_key: str | None = None,
+        ca_cert: str | None = None,
+        client_cert: str | None = None,
+        client_key: str | None = None,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_backoff: float = DEFAULT_RETRY_BACKOFF,
         http_client: httpx.Client | None = None,
     ) -> None:
+        if client_key and not client_cert:
+            raise ValueError("配置 client_key 时必须同时提供 client_cert")
+
         self.hub_url = hub_url.rstrip("/")
         self.mcp_endpoint = (
             self.hub_url if self.hub_url.endswith("/mcp") else f"{self.hub_url}/mcp"
         )
+        self.api_key = api_key or None
+        self.ca_cert = ca_cert or None
+        self.client_cert = client_cert or None
+        self.client_key = client_key or None
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff
         self._rpc_id = 0
+
         self._headers = {"Content-Type": "application/json", **(headers or {})}
+        if self.api_key:
+            self._headers["X-API-Key"] = self.api_key
+
         self._owns_client = http_client is None
-        self._client = http_client or httpx.Client(timeout=timeout)
+        if http_client is not None:
+            self._client = http_client
+        else:
+            client_kwargs: dict[str, Any] = {"timeout": timeout}
+            if self.ca_cert:
+                client_kwargs["verify"] = self.ca_cert
+            if self.client_cert:
+                client_kwargs["cert"] = (
+                    (self.client_cert, self.client_key) if self.client_key else self.client_cert
+                )
+            self._client = httpx.Client(**client_kwargs)
 
     def close(self) -> None:
         if self._owns_client:
@@ -172,15 +247,32 @@ class HubMCPClient:
         self._rpc_id += 1
         return self._rpc_id
 
-    def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _rpc(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        retryable: bool = False,
+    ) -> dict[str, Any]:
         payload = {
             "jsonrpc": "2.0",
             "id": self._next_id(),
             "method": method,
             "params": params or {},
         }
-        resp = self._client.post(self.mcp_endpoint, json=payload, headers=self._headers)
-        resp.raise_for_status()
+        if retryable:
+            resp = _post_with_retry(
+                self._client,
+                self.mcp_endpoint,
+                json_payload=payload,
+                headers=self._headers,
+                max_retries=self.max_retries,
+                backoff_base=self.retry_backoff,
+            )
+        else:
+            resp = self._client.post(self.mcp_endpoint, json=payload, headers=self._headers)
+            resp.raise_for_status()
+
         data = resp.json()
         if "error" in data and data["error"]:
             err = data["error"]
@@ -197,6 +289,7 @@ class HubMCPClient:
                 "capabilities": {},
                 "clientInfo": {"name": "lan-ops-copilot", "version": "1.0.0"},
             },
+            retryable=True,
         )
         # 按 MCP 规范发送 initialized 通知（部分轻量实现可能忽略）
         try:
@@ -210,13 +303,14 @@ class HubMCPClient:
         return data.get("result", data)
 
     def list_tools(self) -> list[dict[str, Any]]:
-        data = self._rpc("tools/list", {})
+        data = self._rpc("tools/list", {}, retryable=True)
         result = data.get("result", data)
         tools = result.get("tools", []) if isinstance(result, dict) else []
         return list(tools)
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> MCPToolResult:
-        data = self._rpc("tools/call", {"name": name, "arguments": arguments})
+        # tools/call 可能触发提案写入等非幂等操作，默认不自动重试
+        data = self._rpc("tools/call", {"name": name, "arguments": arguments}, retryable=False)
         result = data.get("result", data)
         is_error = bool(result.get("isError", False)) if isinstance(result, dict) else False
 
@@ -239,7 +333,7 @@ class HubMCPClient:
 class OpenAICompatibleLLMClient:
     """
     兼容 vLLM / SGLang / Ollama 等所有内网 OpenAI 协议推理服务。
-    直接使用 httpx 调用 /chat/completions，零重型 SDK 依赖。
+    直接使用 httpx 调用 /chat/completions，零重型 SDK 依赖，支持有限指数退避重试。
     """
 
     def __init__(
@@ -249,6 +343,8 @@ class OpenAICompatibleLLMClient:
         api_key: str = "EMPTY",
         temperature: float = 0.1,
         timeout: float = 120.0,
+        max_retries: int = DEFAULT_MAX_RETRIES,
+        retry_backoff: float = DEFAULT_RETRY_BACKOFF,
         http_client: httpx.Client | None = None,
     ) -> None:
         cleaned = base_url.rstrip("/")
@@ -258,6 +354,8 @@ class OpenAICompatibleLLMClient:
         self.model = model
         self.api_key = api_key or "EMPTY"
         self.temperature = temperature
+        self.max_retries = max_retries
+        self.retry_backoff = retry_backoff
         self._owns_client = http_client is None
         self._client = http_client or httpx.Client(timeout=timeout)
 
@@ -283,8 +381,14 @@ class OpenAICompatibleLLMClient:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
-        resp = self._client.post(self.endpoint, json=payload, headers=headers)
-        resp.raise_for_status()
+        resp = _post_with_retry(
+            self._client,
+            self.endpoint,
+            json_payload=payload,
+            headers=headers,
+            max_retries=self.max_retries,
+            backoff_base=self.retry_backoff,
+        )
         body = resp.json()
         choices = body.get("choices") or []
         if not choices:
@@ -721,6 +825,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="LAN-Ops Hub 地址（默认 http://127.0.0.1:8000）",
     )
     parser.add_argument(
+        "--hub-api-key",
+        default=os.getenv("OPS_HUB_API_KEY", ""),
+        help="Hub 认证 API Key（默认读取环境变量 OPS_HUB_API_KEY）",
+    )
+    parser.add_argument(
+        "--hub-ca-cert",
+        default=os.getenv("OPS_HUB_CA_CERT", ""),
+        help="Hub mTLS 服务端 CA 证书路径（可选）",
+    )
+    parser.add_argument(
+        "--hub-client-cert",
+        default=os.getenv("OPS_HUB_CLIENT_CERT", ""),
+        help="Hub mTLS 客户端证书路径（可选）",
+    )
+    parser.add_argument(
+        "--hub-client-key",
+        default=os.getenv("OPS_HUB_CLIENT_KEY", ""),
+        help="Hub mTLS 客户端私钥路径（可选，需配合 --hub-client-cert 使用）",
+    )
+    parser.add_argument(
         "--base-url",
         default=os.getenv("LLM_BASE_URL", "http://127.0.0.1:11434/v1"),
         help="内网 OpenAI 协议推理服务 base_url（支持 vLLM / SGLang / Ollama）",
@@ -777,7 +901,13 @@ def main(argv: list[str] | None = None) -> int:
         print(result.answer)
         return 0
 
-    mcp_http = HubMCPClient(hub_url=args.hub_url)
+    mcp_http = HubMCPClient(
+        hub_url=args.hub_url,
+        api_key=args.hub_api_key or None,
+        ca_cert=args.hub_ca_cert or None,
+        client_cert=args.hub_client_cert or None,
+        client_key=args.hub_client_key or None,
+    )
     llm_http = OpenAICompatibleLLMClient(
         base_url=args.base_url,
         model=args.model,
@@ -808,8 +938,16 @@ def main(argv: list[str] | None = None) -> int:
                 break
             if not user_q or user_q.lower() in {"exit", "quit", "q"}:
                 break
-            result = copilot.run(user_q)
-            print("\n" + result.answer)
+            try:
+                result = copilot.run(user_q)
+                print("\n" + result.answer)
+            except KeyboardInterrupt:
+                print("\n[已中断] 当前查询已取消，可继续输入新问题（输入 exit/quit 退出）。")
+            except Exception as exc:
+                print(
+                    f"\n[错误] 本次排障查询失败：{exc}\n"
+                    "请检查 Hub / 本地模型服务状态后重试，或输入 exit 退出。"
+                )
         return 0
     finally:
         mcp_http.close()

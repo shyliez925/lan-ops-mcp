@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,17 +21,24 @@ const (
 	AgentVersion                = "1.0.0"
 )
 
+var (
+	utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+	warnf   = log.Printf
+)
+
 // TLSConfig holds mTLS certificate settings for connecting to Ops-MCP Hub.
 type TLSConfig struct {
-	CACert             string `json:"ca_cert"`
-	ClientCert         string `json:"client_cert"`
-	ClientKey          string `json:"client_key"`
-	InsecureSkipVerify bool   `json:"insecure_skip_verify"`
+	CACert                     string `json:"ca_cert"`
+	ClientCert                 string `json:"client_cert"`
+	ClientKey                  string `json:"client_key"`
+	InsecureSkipVerify         bool   `json:"insecure_skip_verify"`
+	AllowInsecureSkipVerifyAck bool   `json:"allow_insecure_skip_verify_ack"`
 }
 
 // Config defines the runtime configuration and strict security whitelists for ops-agent.
 type Config struct {
 	HubURL               string            `json:"hub_url"`
+	AgentToken           string            `json:"agent_token"`
 	TLS                  TLSConfig         `json:"tls"`
 	HostID               string            `json:"host_id"`
 	Dept                 string            `json:"dept"`
@@ -70,6 +79,8 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
 	}
+	raw = bytes.TrimPrefix(raw, utf8BOM)
+
 	cfg := Default()
 	ext := strings.ToLower(filepath.Ext(path))
 	trimmed := bytes.TrimSpace(raw)
@@ -92,6 +103,11 @@ func Load(path string) (*Config, error) {
 
 // ApplyDefaults fills missing optional fields and ensures maps are non-nil.
 func (c *Config) ApplyDefaults() {
+	if c.AgentToken == "" {
+		if envTok := strings.TrimSpace(os.Getenv("OPS_AGENT_TOKEN")); envTok != "" {
+			c.AgentToken = envTok
+		}
+	}
 	if c.HostID == "" {
 		if h, err := os.Hostname(); err == nil && h != "" {
 			c.HostID = h
@@ -125,18 +141,41 @@ func (c *Config) ApplyDefaults() {
 	}
 }
 
-// Validate checks mandatory configuration fields.
+// Validate checks mandatory configuration fields and transport security constraints.
 func (c *Config) Validate() error {
 	if c.HubURL == "" {
 		return errors.New("config: hub_url is required")
 	}
-	if !strings.HasPrefix(c.HubURL, "ws://") && !strings.HasPrefix(c.HubURL, "wss://") {
+	u, err := url.Parse(c.HubURL)
+	if err != nil {
+		return fmt.Errorf("config: invalid hub_url %q: %w", c.HubURL, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "ws" && scheme != "wss" {
 		return fmt.Errorf("config: hub_url must start with ws:// or wss://, got %q", c.HubURL)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return fmt.Errorf("config: hub_url %q is missing hostname", c.HubURL)
+	}
+	if scheme == "ws" && !isLoopbackHost(host) {
+		return fmt.Errorf("config: plaintext ws:// is only allowed for loopback hosts (127.0.0.1, localhost, ::1); non-loopback hub %q must use wss://", host)
 	}
 	if (c.TLS.ClientCert != "" && c.TLS.ClientKey == "") || (c.TLS.ClientCert == "" && c.TLS.ClientKey != "") {
 		return errors.New("config: tls.client_cert and tls.client_key must both be set for mTLS")
 	}
+	if c.TLS.InsecureSkipVerify {
+		if !c.TLS.AllowInsecureSkipVerifyAck {
+			return errors.New("config: tls.insecure_skip_verify=true requires explicit tls.allow_insecure_skip_verify_ack=true")
+		}
+		warnf("WARNING [SECURITY]: tls.insecure_skip_verify is enabled (acknowledged via allow_insecure_skip_verify_ack); TLS certificate verification is DISABLED!")
+	}
 	return nil
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
 }
 
 // IsServiceAllowed returns true if name is explicitly present in AllowedServices.
@@ -155,6 +194,7 @@ func (c *Config) IsServiceAllowed(name string) bool {
 // parseSimpleYAML parses flat keys, single-level maps, and string lists in YAML
 // without any external dependencies.
 func parseSimpleYAML(data []byte, cfg *Config) error {
+	data = bytes.TrimPrefix(data, utf8BOM)
 	scanner := bufio.NewScanner(bytes.NewReader(data))
 	section := ""
 	lineNum := 0
@@ -177,10 +217,13 @@ func parseSimpleYAML(data []byte, cfg *Config) error {
 				return fmt.Errorf("line %d: invalid yaml syntax", lineNum)
 			}
 			if v == "" {
+				if !isKnownYAMLSection(k) {
+					warnf("WARNING [config]: unknown YAML section %q at line %d (ignored)", k, lineNum)
+				}
 				section = k
 				continue
 			}
-			if err := setTopLevelField(cfg, k, unquoteYAML(v)); err != nil {
+			if err := setTopLevelField(cfg, k, unquoteYAML(v), lineNum); err != nil {
 				return fmt.Errorf("line %d: %w", lineNum, err)
 			}
 			continue
@@ -194,6 +237,8 @@ func parseSimpleYAML(data []byte, cfg *Config) error {
 			item := unquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
 			if section == "allowed_services" {
 				cfg.AllowedServices = append(cfg.AllowedServices, item)
+			} else if isKnownYAMLSection(section) {
+				warnf("WARNING [config]: unexpected list item in YAML section %q at line %d (ignored)", section, lineNum)
 			}
 			continue
 		}
@@ -218,6 +263,14 @@ func parseSimpleYAML(data []byte, cfg *Config) error {
 					return fmt.Errorf("line %d: invalid bool %q", lineNum, val)
 				}
 				cfg.TLS.InsecureSkipVerify = b
+			case "allow_insecure_skip_verify_ack":
+				b, err := strconv.ParseBool(val)
+				if err != nil {
+					return fmt.Errorf("line %d: invalid bool %q", lineNum, val)
+				}
+				cfg.TLS.AllowInsecureSkipVerifyAck = b
+			default:
+				warnf("WARNING [config]: unknown YAML key %q in section \"tls\" at line %d (ignored)", k, lineNum)
 			}
 		case "log_paths":
 			cfg.LogPaths[k] = val
@@ -227,15 +280,28 @@ func parseSimpleYAML(data []byte, cfg *Config) error {
 			cfg.AllowedCacheDirs[k] = val
 		case "allowed_share_mappings":
 			cfg.AllowedShareMappings[k] = val
+		default:
+			// Unknown section already warned when section header was parsed
 		}
 	}
 	return scanner.Err()
 }
 
-func setTopLevelField(cfg *Config, key, val string) error {
+func isKnownYAMLSection(section string) bool {
+	switch section {
+	case "tls", "log_paths", "config_paths", "allowed_services", "allowed_cache_dirs", "allowed_share_mappings":
+		return true
+	default:
+		return false
+	}
+}
+
+func setTopLevelField(cfg *Config, key, val string, lineNum int) error {
 	switch key {
 	case "hub_url":
 		cfg.HubURL = val
+	case "agent_token":
+		cfg.AgentToken = val
 	case "host_id":
 		cfg.HostID = val
 	case "dept":
@@ -254,6 +320,8 @@ func setTopLevelField(cfg *Config, key, val string) error {
 			return fmt.Errorf("invalid int for session_ttl_minutes: %w", err)
 		}
 		cfg.SessionTTLMinutes = n
+	default:
+		warnf("WARNING [config]: unknown YAML configuration key %q at line %d (ignored)", key, lineNum)
 	}
 	return nil
 }
