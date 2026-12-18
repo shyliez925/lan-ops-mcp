@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Lan-Ops-MCP 局域网 mTLS 双向认证 PKI 证书分层生成脚本
+# Lan-Ops-MCP 局域网 mTLS 双向认证 + Hub Ed25519 能力签名密钥分层生成脚本
 #
 # 信任域分层输出目录（严格最小权限隔离）：
 #   <out>/ca/                  仅保留在离线/受控签发机：ca.crt, ca.key, ca.srl
-#   <out>/hub/                 仅放置 Hub 必需的 3 个文件：ca.crt, hub.crt, hub.key
-#   <out>/agents/<host_id>/    每台终端独立子目录：ca.crt, agent.crt, agent.key
+#   <out>/hub/                 仅放置 Hub 必需的 6 个文件：
+#                              ca.crt, hub.crt, hub.key (0600),
+#                              hub_ed25519.key (0600), hub_ed25519.pub, hub_ed25519.pub.b64
+#   <out>/agents/<host_id>/    每台终端独立子目录：
+#                              ca.crt, agent.crt, agent.key (0600),
+#                              hub_ed25519.pub, hub_ed25519.pub.b64
 #
 # 安全基线：
 #   - 启动即设置 umask 077，并对输出根目录及各级子目录执行 chmod 700，
 #     彻底消除私钥生成瞬间出现 0644 的权限竞争窗口。
+#   - hub_ed25519.key（能力令牌签名私钥）仅存放于 <out>/hub/，严禁下发至终端。
 #   - 严禁将 <out>/ca/ 或 <out>/agents/ 复制到 Hub 容器宿主机。
 #   - 中期建议通过 SCEP / EST (RFC 7030) 或 AD CS Auto-Enrollment 实现端侧本地生成私钥，
 #     避免 Agent 私钥经由 SMB 共享传输。
@@ -47,17 +52,17 @@ usage() {
       --hub-dns DNS[,DNS]  Ops-MCP Hub 内网域名，支持逗号分隔或重复传参
       --host-id ID[,ID]    端侧 Agent 主机标识（写入 CN 与 SAN），支持逗号分隔或重复传参
                            （未指定且非 --agent-only 时默认生成 local-agent-01）
-      --agent-only         仅签发新的 Agent 客户端证书（复用 <out>/ca/ 中现有 CA）
+      --agent-only         仅签发新的 Agent 客户端证书（复用 <out>/ca/ 与 <out>/hub/ 中的 Ed25519 公钥）
       --ca-days N          根 CA 有效期天数（默认: 3650）
       --days N             服务端/客户端证书有效期天数（默认: 825）
       --org NAME           证书 Organization 名称（默认: "Lan-Ops-MCP Internal PKI"）
-      --force              强制覆盖已存在的 CA / Hub / Agent 证书
+      --force              强制覆盖已存在的 CA / Hub / Ed25519 / Agent 密钥与证书
   -h, --help               显示帮助信息
 
 输出目录结构:
   <out>/ca/                ca.crt, ca.key, ca.srl   (仅签发机留存，严禁外传)
-  <out>/hub/               ca.crt, hub.crt, hub.key (仅挂载至 Hub 容器)
-  <out>/agents/<host_id>/  ca.crt, agent.crt, agent.key (按主机隔离分发)
+  <out>/hub/               ca.crt, hub.crt, hub.key, hub_ed25519.key, hub_ed25519.pub, hub_ed25519.pub.b64
+  <out>/agents/<host_id>/  ca.crt, agent.crt, agent.key, hub_ed25519.pub, hub_ed25519.pub.b64
 EOF
 }
 
@@ -211,11 +216,14 @@ EOF
 fi
 
 # ------------------------------------------------------------------------------
-# 2. 生成 Ops-MCP Hub 服务端证书（仅放置 ca.crt, hub.crt, hub.key 至 <out>/hub/）
+# 2. 生成 Ops-MCP Hub 服务端证书与 Ed25519 能力签名密钥对（<out>/hub/）
 # ------------------------------------------------------------------------------
 HUB_CA_CRT="$HUB_DIR/ca.crt"
 HUB_KEY="$HUB_DIR/hub.key"
 HUB_CRT="$HUB_DIR/hub.crt"
+HUB_ED25519_KEY="$HUB_DIR/hub_ed25519.key"
+HUB_ED25519_PUB="$HUB_DIR/hub_ed25519.pub"
+HUB_ED25519_PUB_B64="$HUB_DIR/hub_ed25519.pub.b64"
 
 if [[ "$AGENT_ONLY" -eq 0 ]]; then
   cp -f "$CA_CRT" "$HUB_CA_CRT"
@@ -270,10 +278,41 @@ EOF
     openssl verify -CAfile "$HUB_CA_CRT" "$HUB_CRT"
     echo "[OK]   Hub 服务端证书已生成: $HUB_CRT (SAN: ${SAN_LINE})"
   fi
+
+  # 2b. 生成或复用 Hub Ed25519 能力签名密钥对
+  # 私钥 hub_ed25519.key (600) 仅放 <out>/hub/；公钥 PEM 与原始 32 字节 base64 同步分发至 Agent
+  if [[ -f "$HUB_ED25519_KEY" && "$FORCE" -eq 0 ]]; then
+    chmod 600 "$HUB_ED25519_KEY"
+    echo "[INFO] 检测到已有 Hub Ed25519 签名私钥，直接复用（如需重建请传 --force）: $HUB_ED25519_KEY"
+  else
+    echo "[INFO] 生成 Hub Ed25519 能力签名密钥对..."
+    openssl genpkey -algorithm ED25519 -out "$HUB_ED25519_KEY"
+    chmod 600 "$HUB_ED25519_KEY"
+  fi
+
+  if [[ ! -f "$HUB_ED25519_PUB" || "$FORCE" -eq 1 ]]; then
+    openssl pkey -in "$HUB_ED25519_KEY" -pubout -out "$HUB_ED25519_PUB"
+    chmod 644 "$HUB_ED25519_PUB"
+  fi
+
+  if [[ ! -f "$HUB_ED25519_PUB_B64" || "$FORCE" -eq 1 ]]; then
+    # Ed25519 SubjectPublicKeyInfo DER 为固定 44 字节（12 字节 ASN.1 头 + 32 字节原始公钥）
+    openssl pkey -in "$HUB_ED25519_KEY" -pubout -outform DER | tail -c 32 | base64 | tr -d '\r\n' > "$HUB_ED25519_PUB_B64"
+    printf '\n' >> "$HUB_ED25519_PUB_B64"
+    chmod 644 "$HUB_ED25519_PUB_B64"
+  fi
+  echo "[OK]   Hub Ed25519 密钥对已就绪: $HUB_ED25519_KEY (0600), $HUB_ED25519_PUB, $HUB_ED25519_PUB_B64"
+else
+  # --agent-only 模式下若存在 hub_ed25519.pub 但缺少 .b64，自动补齐派生
+  if [[ -f "$HUB_ED25519_PUB" && ! -f "$HUB_ED25519_PUB_B64" ]]; then
+    openssl pkey -pubin -in "$HUB_ED25519_PUB" -outform DER | tail -c 32 | base64 | tr -d '\r\n' > "$HUB_ED25519_PUB_B64"
+    printf '\n' >> "$HUB_ED25519_PUB_B64"
+    chmod 644 "$HUB_ED25519_PUB_B64"
+  fi
 fi
 
 # ------------------------------------------------------------------------------
-# 3. 为每个 host_id 生成端侧 Agent 客户端证书（独立目录 <out>/agents/<host_id>/）
+# 3. 为每个 host_id 生成端侧 Agent 客户端证书并同步 Hub Ed25519 公钥
 # ------------------------------------------------------------------------------
 for host_id in "${HOST_IDS[@]}"; do
   # 校验 host_id 合法性（字母、数字、点、短横线、下划线，禁止路径穿越）
@@ -293,9 +332,19 @@ for host_id in "${HOST_IDS[@]}"; do
   cp -f "$CA_CRT" "$AGENT_CA_CRT"
   chmod 644 "$AGENT_CA_CRT"
 
+  # 同步复制 Hub Ed25519 公钥（PEM + 原始 32 字节 base64）至每个 Agent 目录（绝不复制私钥）
+  if [[ -f "$HUB_ED25519_PUB" ]]; then
+    cp -f "$HUB_ED25519_PUB" "$AGENT_HOST_DIR/hub_ed25519.pub"
+    chmod 644 "$AGENT_HOST_DIR/hub_ed25519.pub"
+  fi
+  if [[ -f "$HUB_ED25519_PUB_B64" ]]; then
+    cp -f "$HUB_ED25519_PUB_B64" "$AGENT_HOST_DIR/hub_ed25519.pub.b64"
+    chmod 644 "$AGENT_HOST_DIR/hub_ed25519.pub.b64"
+  fi
+
   if [[ -f "$AGENT_KEY" && -f "$AGENT_CRT" && "$FORCE" -eq 0 ]]; then
     chmod 600 "$AGENT_KEY"
-    echo "[INFO] 检测到已有 Agent 证书，跳过生成: $AGENT_CRT"
+    echo "[INFO] 检测到已有 Agent 证书，跳过生成（已同步 Ed25519 公钥）: $AGENT_CRT"
     continue
   fi
 
@@ -328,15 +377,15 @@ done
 
 echo ""
 echo "=============================================================================="
-echo "PKI 证书分层生成完毕，输出根目录: $OUT_DIR"
-echo "  - CA 根目录 (仅留存离线签发机):   $CA_DIR"
+echo "PKI 证书与 Ed25519 能力签名密钥分层生成完毕，输出根目录: $OUT_DIR"
+echo "  - CA 根目录 (仅留存离线签发机):     $CA_DIR"
 if [[ "$AGENT_ONLY" -eq 0 ]]; then
-  echo "  - Hub 挂载目录 (仅含 3 个文件):   $HUB_DIR"
+  echo "  - Hub 挂载目录 (mTLS + Ed25519):    $HUB_DIR"
 fi
-echo "  - Agent 隔离目录 (按主机分目录):  $AGENTS_DIR/<host_id>/"
+echo "  - Agent 隔离目录 (含 Ed25519 公钥): $AGENTS_DIR/<host_id>/"
 echo ""
 echo "安全提示："
-echo "  1. 严禁将 ca/ (含 ca.key) 或 agents/ 复制到 Hub 容器宿主机或提交至 Git 仓库。"
+echo "  1. 严禁将 ca/ (含 ca.key)、agents/ 或 hub_ed25519.key 泄露至非授权主机或提交至 Git 仓库。"
 echo "  2. SMB 分发 agents/<host_id>/ 时应配置按计算机账号 (<DOMAIN>\\<HOST>$) 的最小 NTFS/SMB ACL，"
 echo "     并在 GPO 安装脚本启用 -RemoveSourceKeyAfterInstall 于落盘后自动清理源端私钥。"
 echo "  3. 中期建议演进至企业 SCEP / EST (RFC 7030) 或 AD CS Auto-Enrollment，由端侧本地生成私钥。"

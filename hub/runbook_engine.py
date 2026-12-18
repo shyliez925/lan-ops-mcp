@@ -1,4 +1,4 @@
-"""Strict 4-runbook whitelist engine with atomic state machine and zero raw-shell execution."""
+"""Strict runbook whitelist + L2 approved shell engine with Ed25519 capability tokens."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import re
 import uuid
 from typing import Any, Dict, Literal, Optional, Type
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator, model_validator
 
 try:
     from .agent_manager import (
@@ -19,8 +19,10 @@ try:
         UnauthorizedHostError,
     )
     from .audit import AuditStore
+    from .capability import CapabilitySigner, compute_cmd_sha256
     from .config import HubConfig
     from .redactor import redact_data
+    from .shell_policy import MAX_COMMAND_LENGTH, check_hard_blocked
 except ImportError:
     from agent_manager import (
         AgentError,
@@ -31,8 +33,10 @@ except ImportError:
         UnauthorizedHostError,
     )
     from audit import AuditStore
+    from capability import CapabilitySigner, compute_cmd_sha256
     from config import HubConfig
     from redactor import redact_data
+    from shell_policy import MAX_COMMAND_LENGTH, check_hard_blocked
 
 
 ALLOWED_RUNBOOKS = (
@@ -40,6 +44,7 @@ ALLOWED_RUNBOOKS = (
     "network_repair",
     "clear_client_cache",
     "collect_diag_bundle",
+    "exec_shell",
 )
 
 SERVICE_ID_REGEX = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{1,63}$")
@@ -63,7 +68,7 @@ class InvalidProposalStateError(RunbookError):
 
 
 class UserApprovalRequiredError(RunbookError):
-    """Raised when a high-risk or user-approval-required runbook lacks user_approved=True."""
+    """Raised when a runbook explicitly requires user_approved=True and it is not set."""
 
 
 class RestartServiceParams(BaseModel):
@@ -113,26 +118,52 @@ class CollectDiagBundleParams(BaseModel):
     max_age_hours: int = Field(default=24, ge=1, le=168)
 
 
+class ExecShellParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    shell: Literal["cmd", "powershell", "sh"]
+    command: str = Field(..., min_length=1, max_length=MAX_COMMAND_LENGTH)
+    timeout_sec: StrictInt = Field(default=30, ge=1, le=120)
+
+    @field_validator("command")
+    @classmethod
+    def validate_command_not_blocked(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("command cannot be empty")
+        blocked = check_hard_blocked(cleaned)
+        if blocked is not None:
+            raise ValueError(blocked)
+        return cleaned
+
+
 _PARAM_MODELS: Dict[str, Type[BaseModel]] = {
     "restart_service": RestartServiceParams,
     "network_repair": NetworkRepairParams,
     "clear_client_cache": ClearClientCacheParams,
     "collect_diag_bundle": CollectDiagBundleParams,
+    "exec_shell": ExecShellParams,
 }
 
 
 class RunbookEngine:
-    """Manages strict whitelist parameter validation and atomic proposal lifecycle execution."""
+    """Manages strict parameter validation, atomic proposals, and signed Ed25519 write execution."""
 
     def __init__(
         self,
         config: HubConfig,
         audit: AuditStore,
         agent_manager: AgentManager,
+        capability_signer: Optional[CapabilitySigner] = None,
     ) -> None:
         self.config = config
         self.audit = audit
         self.agent_manager = agent_manager
+        self.capability_signer = (
+            capability_signer
+            if capability_signer is not None
+            else CapabilitySigner.from_config(config)
+        )
 
     def validate_runbook_params(
         self, runbook_id: str, params: Dict[str, Any]
@@ -176,6 +207,13 @@ class RunbookEngine:
             if cleaned["scope"] not in allowed:
                 raise RunbookValidationError(
                     f"scope '{cleaned['scope']}' is not in allowed whitelist"
+                )
+        elif runbook_id == "exec_shell":
+            policy = self.config.runbooks.get("exec_shell")
+            allowed_shells = policy.allowed_params.get("shell", ["cmd", "powershell", "sh"]) if policy else ["cmd", "powershell", "sh"]
+            if cleaned["shell"] not in allowed_shells:
+                raise RunbookValidationError(
+                    f"shell '{cleaned['shell']}' is not in allowed whitelist"
                 )
 
         return cleaned
@@ -242,11 +280,11 @@ class RunbookEngine:
                 f"Proposal '{proposal_id}' is in state '{proposal['status']}', expected 'PENDING'."
             )
 
-        # Enforce high_risk / requires_user_approval policy BEFORE transitioning out of PENDING
+        # Enforce requires_user_approval ONLY when explicitly configured on the runbook policy
         policy = self.config.runbooks.get(proposal["runbook_id"])
         is_high_risk = bool(proposal.get("high_risk")) or bool(policy and policy.high_risk)
         req_user_approval = bool(policy and policy.requires_user_approval)
-        if (is_high_risk or req_user_approval) and not user_approved:
+        if req_user_approval and not user_approved:
             await asyncio.to_thread(
                 self.audit.log_event,
                 actor=it_approved_by,
@@ -265,9 +303,20 @@ class RunbookEngine:
                 "Endpoint user approval (user_approved=true) is required for this runbook."
             )
 
-        # Re-validate params before execution (defense in depth)
+        # Re-validate params before execution (defense in depth, including L3 check for exec_shell)
         validated_params = self.validate_runbook_params(
             proposal["runbook_id"], proposal["params"]
+        )
+
+        # Compute canonical command hash and issue one-time Ed25519 exec_approved token
+        method = f"runbook.{proposal['runbook_id']}"
+        cmd_sha256 = compute_cmd_sha256(proposal["runbook_id"], validated_params)
+        cap_token = self.capability_signer.issue_token(
+            host_id=proposal["host_id"],
+            scope="exec_approved",
+            method=method,
+            operator=it_approved_by,
+            cmd_sha256=cmd_sha256,
         )
 
         # Atomic PENDING -> APPROVED
@@ -292,7 +341,11 @@ class RunbookEngine:
             tool_or_runbook=proposal["runbook_id"],
             proposal_id=proposal_id,
             status="APPROVED",
-            details={"user_approved": user_approved, "high_risk": is_high_risk},
+            details={
+                "user_approved": user_approved,
+                "high_risk": is_high_risk,
+                "cmd_sha256": cmd_sha256,
+            },
         )
 
         # Atomic APPROVED -> EXECUTING
@@ -315,14 +368,15 @@ class RunbookEngine:
             tool_or_runbook=proposal["runbook_id"],
             proposal_id=proposal_id,
             status="EXECUTING",
-            details={"params": validated_params},
+            details={"params": validated_params, "cmd_sha256": cmd_sha256},
         )
 
         try:
             rpc_result = await self.agent_manager.call_agent(
                 proposal["host_id"],
-                method=f"runbook.{proposal['runbook_id']}",
+                method=method,
                 params=validated_params,
+                capability_token=cap_token,
                 require_auth=True,
             )
             redacted_data, redaction_count = redact_data(rpc_result.get("data", {}))
@@ -349,7 +403,7 @@ class RunbookEngine:
             if isinstance(exc, HostOfflineError):
                 public_err = "HOST_OFFLINE: Target host is offline."
             elif isinstance(exc, UnauthorizedHostError):
-                public_err = "HOST_UNAUTHORIZED: Target host has no active authorization session."
+                public_err = "HOST_UNAUTHORIZED: Target host is not authorized."
             elif isinstance(exc, AgentTimeoutError):
                 public_err = "AGENT_TIMEOUT: Endpoint RPC timed out."
             elif isinstance(exc, AgentRPCError):

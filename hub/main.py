@@ -21,8 +21,10 @@ from pydantic import BaseModel, Field
 try:
     from .agent_manager import AgentManager, HostOfflineError
     from .audit import AuditStore
+    from .capability import CapabilitySigner
     from .config import ApiKeyEntry, HubConfig, load_config
     from .mcp_server import MCPServer
+    from .self_hosted_diag import SelfHostedDiagRunner
     from .runbook_engine import (
         InvalidProposalStateError,
         ProposalNotFoundError,
@@ -33,8 +35,10 @@ try:
 except ImportError:
     from agent_manager import AgentManager, HostOfflineError
     from audit import AuditStore
+    from capability import CapabilitySigner
     from config import ApiKeyEntry, HubConfig, load_config
     from mcp_server import MCPServer
+    from self_hosted_diag import SelfHostedDiagRunner
     from runbook_engine import (
         InvalidProposalStateError,
         ProposalNotFoundError,
@@ -79,6 +83,12 @@ class RejectProposalRequest(BaseModel):
     reason: str = Field(default="")
 
 
+class TriggerDiagRequest(BaseModel):
+    host_id: str = Field(..., min_length=1, max_length=64)
+    symptom: str = Field(default="IT 控制台主动发起自托管诊断", max_length=2000)
+    reporter: Optional[str] = Field(default=None, max_length=128)
+
+
 def create_app(config: Optional[HubConfig] = None) -> FastAPI:
     """Build and wire the Ops-MCP Hub FastAPI application."""
     cfg = config if config is not None else load_config()
@@ -86,9 +96,18 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
     cfg.enforce_security_defaults()
 
     audit_store = AuditStore(cfg.db_path)
+    capability_signer = CapabilitySigner.from_config(cfg)
     agent_manager = AgentManager(cfg, audit_store)
-    runbook_engine = RunbookEngine(cfg, audit_store, agent_manager)
-    mcp_server = MCPServer(cfg, audit_store, agent_manager, runbook_engine)
+    runbook_engine = RunbookEngine(
+        cfg, audit_store, agent_manager, capability_signer=capability_signer
+    )
+    mcp_server = MCPServer(
+        cfg, audit_store, agent_manager, runbook_engine, capability_signer=capability_signer
+    )
+    diag_runner = SelfHostedDiagRunner(
+        cfg, audit_store, agent_manager, mcp_server, capability_signer=capability_signer
+    )
+    agent_manager.set_diag_trigger(diag_runner.trigger)
     console_sessions: Dict[str, ConsoleSession] = {}
 
     @asynccontextmanager
@@ -97,12 +116,13 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
         try:
             yield
         finally:
+            await diag_runner.shutdown()
             await agent_manager.stop_cleanup_loop()
             audit_store.close()
 
     app = FastAPI(
         title="Ops-MCP Hub",
-        version="1.0.0",
+        version="2.0.0",
         description="LAN Private-Model AI Operations Gateway & MCP Server",
         lifespan=lifespan,
     )
@@ -110,9 +130,11 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
     # Expose core components on app.state for inspection & testing
     app.state.config = cfg
     app.state.audit = audit_store
+    app.state.capability_signer = capability_signer
     app.state.agent_manager = agent_manager
     app.state.runbook_engine = runbook_engine
     app.state.mcp_server = mcp_server
+    app.state.diag_runner = diag_runner
     app.state.console_sessions = console_sessions
 
     # ------------------------------------------------------------------
@@ -516,6 +538,66 @@ def create_app(config: Optional[HubConfig] = None) -> FastAPI:
             ) from exc
 
         return {"ok": True, "proposal": proposal}
+
+
+    # ------------------------------------------------------------------
+    # Self-Hosted AI Diagnostics Endpoints (Mode 1)
+    # ------------------------------------------------------------------
+    @app.get("/api/diag/tickets")
+    async def api_list_diag_tickets(
+        limit: int = Query(default=50, ge=1, le=200),
+        host_id: Optional[str] = Query(default=None),
+        status: Optional[str] = Query(default=None),
+        _caller: ApiKeyEntry = Depends(require_auth({"it_admin", "auditor"})),
+    ) -> Dict[str, Any]:
+        items = await asyncio.to_thread(
+            audit_store.list_diag_tickets,
+            limit=limit,
+            host_id=host_id,
+            status=status,
+        )
+        return {"tickets": items, "total": len(items)}
+
+    @app.get("/api/diag/tickets/{ticket_id}")
+    async def api_get_diag_ticket(
+        ticket_id: str,
+        _caller: ApiKeyEntry = Depends(require_auth({"it_admin", "auditor"})),
+    ) -> Dict[str, Any]:
+        ticket = await asyncio.to_thread(audit_store.get_diag_ticket, ticket_id)
+        if not ticket:
+            raise HTTPException(
+                status_code=404,
+                detail={"error_code": "TICKET_NOT_FOUND", "message": "Diagnostic ticket not found."},
+            )
+        return {"ticket": ticket}
+
+    @app.post("/api/diag/trigger")
+    async def api_trigger_diag(
+        body: TriggerDiagRequest,
+        caller: ApiKeyEntry = Depends(require_auth({"it_admin"})),
+    ) -> Dict[str, Any]:
+        host_id = body.host_id.strip()
+        if not agent_manager.get_agent(host_id):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error_code": "HOST_OFFLINE",
+                    "message": "Target host is offline and cannot be diagnosed.",
+                },
+            )
+        reporter = (body.reporter or "").strip() or caller.name
+        ticket = diag_runner.trigger(
+            host_id=host_id,
+            symptom=body.symptom,
+            reporter=reporter,
+        )
+        return {
+            "ok": True,
+            "ticket_id": ticket["ticket_id"],
+            "status": ticket["status"],
+            "mode": ticket["mode"],
+            "ticket": ticket,
+        }
 
     @app.get("/api/audit")
     async def api_list_audit(

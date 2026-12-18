@@ -1,4 +1,4 @@
-"""MCP JSON-RPC 2.0 Server implementation exposing exactly 12 Ops tools."""
+"""MCP JSON-RPC 2.0 Server implementation with Ed25519 capability tokens, Shell L1/L2/L3, and ImageContent."""
 
 from __future__ import annotations
 
@@ -18,9 +18,11 @@ try:
         UnauthorizedHostError,
     )
     from .audit import AuditStore
+    from .capability import CapabilitySigner
     from .config import HubConfig
     from .redactor import redact_data, redact_text, wrap_untrusted
     from .runbook_engine import RunbookEngine, RunbookValidationError
+    from .shell_policy import MAX_COMMAND_LENGTH, check_hard_blocked, validate_readonly_command
 except ImportError:
     from agent_manager import (
         AgentError,
@@ -30,9 +32,11 @@ except ImportError:
         UnauthorizedHostError,
     )
     from audit import AuditStore
+    from capability import CapabilitySigner
     from config import HubConfig
     from redactor import redact_data, redact_text, wrap_untrusted
     from runbook_engine import RunbookEngine, RunbookValidationError
+    from shell_policy import MAX_COMMAND_LENGTH, check_hard_blocked, validate_readonly_command
 
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
@@ -45,7 +49,9 @@ READ_ONLY_TOOLS = (
     "tail_app_logs",
     "query_windows_events",
     "read_app_config",
+    "capture_screen",
     "capture_error_window_ocr",
+    "exec_readonly_shell",
 )
 
 PROPOSAL_TOOL_TO_RUNBOOK = {
@@ -53,6 +59,7 @@ PROPOSAL_TOOL_TO_RUNBOOK = {
     "propose_network_repair": "network_repair",
     "propose_clear_client_cache": "clear_client_cache",
     "propose_collect_diag_bundle": "collect_diag_bundle",
+    "propose_shell_command": "exec_shell",
 }
 
 _SAFE_HOST_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
@@ -100,7 +107,7 @@ def _validate_network_target(raw: str) -> str:
 
 
 # ----------------------------------------------------------------------
-# Strict Pydantic v2 Input Models for All 8 Read-Only MCP Tools
+# Strict Pydantic v2 Input Models for All Read-Only MCP Tools
 # ----------------------------------------------------------------------
 class ListAuthorizedHostsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -222,11 +229,28 @@ class ReadAppConfigArgs(BaseModel):
         return cleaned
 
 
+class CaptureScreenArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str
+    mode: Literal["active_window", "full_screen"] = "active_window"
+    max_width: StrictInt = Field(default=1280, ge=320, le=2560)
+    quality: StrictInt = Field(default=75, ge=30, le=95)
+
+    @field_validator("host_id")
+    @classmethod
+    def check_host_id(cls, v: str) -> str:
+        return _validate_safe_host_id(v)
+
+
 class CaptureErrorWindowOcrArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     host_id: str
     window_title_hint: Optional[str] = Field(default=None, max_length=128)
+    mode: Optional[Literal["active_window", "full_screen"]] = None
+    max_width: Optional[StrictInt] = Field(default=None, ge=320, le=2560)
+    quality: Optional[StrictInt] = Field(default=None, ge=30, le=95)
 
     @field_validator("host_id")
     @classmethod
@@ -243,6 +267,20 @@ class CaptureErrorWindowOcrArgs(BaseModel):
         return v.strip()
 
 
+class ExecReadonlyShellArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    host_id: str
+    shell: Literal["cmd", "powershell", "sh"]
+    command: str = Field(..., min_length=1, max_length=MAX_COMMAND_LENGTH)
+    timeout_sec: StrictInt = Field(default=15, ge=1, le=30)
+
+    @field_validator("host_id")
+    @classmethod
+    def check_host_id(cls, v: str) -> str:
+        return _validate_safe_host_id(v)
+
+
 READ_ONLY_ARG_MODELS: Dict[str, Type[BaseModel]] = {
     "list_authorized_hosts": ListAuthorizedHostsArgs,
     "get_host_health": GetHostHealthArgs,
@@ -251,7 +289,9 @@ READ_ONLY_ARG_MODELS: Dict[str, Type[BaseModel]] = {
     "tail_app_logs": TailAppLogsArgs,
     "query_windows_events": QueryWindowsEventsArgs,
     "read_app_config": ReadAppConfigArgs,
+    "capture_screen": CaptureScreenArgs,
     "capture_error_window_ocr": CaptureErrorWindowOcrArgs,
+    "exec_readonly_shell": ExecReadonlyShellArgs,
 }
 
 
@@ -278,19 +318,25 @@ class MCPServer:
         audit: AuditStore,
         agent_manager: AgentManager,
         runbook_engine: RunbookEngine,
+        capability_signer: Optional[CapabilitySigner] = None,
     ) -> None:
         self.config = config
         self.audit = audit
         self.agent_manager = agent_manager
         self.runbook_engine = runbook_engine
+        self.capability_signer = (
+            capability_signer
+            if capability_signer is not None
+            else runbook_engine.capability_signer
+        )
 
     def get_tool_definitions(self) -> List[Dict[str, Any]]:
-        """Return exact 12 MCP tool definitions (8 read-only + 4 proposal)."""
+        """Return MCP tool definitions (read-only + L1 shell + screenshot + L2 proposals)."""
         return [
-            # --- 8 Read-only Tools ---
+            # --- Read-only Tools ---
             {
                 "name": "list_authorized_hosts",
-                "description": "List online endpoint hosts that currently have an active user authorization session.",
+                "description": "List online managed endpoint hosts available for operations.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -299,11 +345,11 @@ class MCPServer:
             },
             {
                 "name": "get_host_health",
-                "description": "Read CPU, memory, disk usage, and uptime metrics from an authorized host.",
+                "description": "Read CPU, memory, disk usage, and uptime metrics from a managed host.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "host_id": {"type": "string", "description": "Target authorized host ID"},
+                        "host_id": {"type": "string", "description": "Target managed host ID"},
                     },
                     "required": ["host_id"],
                     "additionalProperties": False,
@@ -311,7 +357,7 @@ class MCPServer:
             },
             {
                 "name": "check_network_reachability",
-                "description": "Test DNS resolution and TCP/HTTP reachability from an authorized host to LAN targets.",
+                "description": "Test DNS resolution and TCP/HTTP reachability from a managed host to LAN targets.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -328,7 +374,7 @@ class MCPServer:
             },
             {
                 "name": "inspect_processes_services",
-                "description": "Inspect running processes and enterprise client service statuses on an authorized host.",
+                "description": "Inspect running processes and enterprise client service statuses on a managed host.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -355,7 +401,7 @@ class MCPServer:
             },
             {
                 "name": "query_windows_events",
-                "description": "Query recent Windows Event Log entries (Application/System) on an authorized host.",
+                "description": "Query recent Windows Event Log entries (Application/System) on a managed host.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -383,19 +429,56 @@ class MCPServer:
                 },
             },
             {
-                "name": "capture_error_window_ocr",
-                "description": "Capture OCR text from the active error dialog window on an authorized host.",
+                "name": "capture_screen",
+                "description": "Capture the active window or full screen as an image (MCP ImageContent) from a managed host.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "host_id": {"type": "string"},
-                        "window_title_hint": {"type": "string"},
+                        "mode": {
+                            "type": "string",
+                            "enum": ["active_window", "full_screen"],
+                            "default": "active_window",
+                        },
+                        "max_width": {"type": "integer", "minimum": 320, "maximum": 2560, "default": 1280},
+                        "quality": {"type": "integer", "minimum": 30, "maximum": 95, "default": 75},
                     },
                     "required": ["host_id"],
                     "additionalProperties": False,
                 },
             },
-            # --- 4 Whitelist Proposal Tools (NEVER execute directly) ---
+            {
+                "name": "capture_error_window_ocr",
+                "description": "Legacy compatible alias for capturing the active error window / screenshot on a managed host.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "host_id": {"type": "string"},
+                        "window_title_hint": {"type": "string"},
+                        "mode": {"type": "string", "enum": ["active_window", "full_screen"]},
+                        "max_width": {"type": "integer", "minimum": 320, "maximum": 2560},
+                        "quality": {"type": "integer", "minimum": 30, "maximum": 95},
+                    },
+                    "required": ["host_id"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "exec_readonly_shell",
+                "description": "Execute a strictly whitelisted L1 read-only diagnostic shell command on a managed host.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "host_id": {"type": "string"},
+                        "shell": {"type": "string", "enum": ["cmd", "powershell", "sh"]},
+                        "command": {"type": "string", "description": "Read-only diagnostic command"},
+                        "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 30, "default": 15},
+                    },
+                    "required": ["host_id", "shell", "command"],
+                    "additionalProperties": False,
+                },
+            },
+            # --- Proposal Tools (NEVER execute directly; require IT admin approval) ---
             {
                 "name": "propose_restart_service",
                 "description": "Create a PENDING proposal to restart a whitelisted service. Requires IT approval before execution.",
@@ -456,6 +539,22 @@ class MCPServer:
                     "additionalProperties": False,
                 },
             },
+            {
+                "name": "propose_shell_command",
+                "description": "Create a PENDING L2 shell command proposal (blocked by L3 redline). Executes only after IT admin approval with a signed Ed25519 token.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "host_id": {"type": "string"},
+                        "shell": {"type": "string", "enum": ["cmd", "powershell", "sh"]},
+                        "command": {"type": "string", "description": "Shell command to propose for IT admin approval"},
+                        "reason": {"type": "string"},
+                        "timeout_sec": {"type": "integer", "minimum": 1, "maximum": 120, "default": 30},
+                    },
+                    "required": ["host_id", "shell", "command", "reason"],
+                    "additionalProperties": False,
+                },
+            },
         ]
 
     async def handle_jsonrpc(
@@ -494,7 +593,7 @@ class MCPServer:
                     "result": {
                         "protocolVersion": MCP_PROTOCOL_VERSION,
                         "capabilities": {"tools": {"listChanged": False}},
-                        "serverInfo": {"name": "ops-mcp-hub", "version": "1.0.0"},
+                        "serverInfo": {"name": "ops-mcp-hub", "version": "2.0.0"},
                     },
                 },
                 200,
@@ -551,6 +650,16 @@ class MCPServer:
             200,
         )
 
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: Dict[str, Any],
+        *,
+        actor: str = "self_hosted_diag",
+    ) -> Dict[str, Any]:
+        """Invoke an MCP tool directly in-process with full validation, signing, redaction, and audit."""
+        return await self._dispatch_tool_call(tool_name, arguments, actor=actor)
+
     async def _dispatch_tool_call(
         self,
         tool_name: str,
@@ -558,7 +667,7 @@ class MCPServer:
         *,
         actor: str,
     ) -> Dict[str, Any]:
-        # 1 & 2. All 8 read-only tools -> strict Pydantic validation (extra="forbid") first
+        # 1. Read-only tools -> strict Pydantic validation (extra="forbid") first
         if tool_name in READ_ONLY_TOOLS:
             model_cls = READ_ONLY_ARG_MODELS[tool_name]
             try:
@@ -596,12 +705,43 @@ class MCPServer:
                 }
 
             host_id = cleaned_args["host_id"]
+
+            # L1 + L3 policy check for exec_readonly_shell
+            if tool_name == "exec_readonly_shell":
+                allowed, policy_reason = validate_readonly_command(
+                    cleaned_args["shell"], cleaned_args["command"]
+                )
+                if not allowed:
+                    await asyncio.to_thread(
+                        self.audit.log_event,
+                        actor=actor,
+                        action="mcp_shell_policy_denied",
+                        host_id=host_id,
+                        tool_or_runbook=tool_name,
+                        status="DENIED",
+                        details={
+                            "shell": cleaned_args["shell"],
+                            "command": cleaned_args["command"],
+                            "reason": policy_reason,
+                        },
+                    )
+                    return _tool_error_result("SHELL_POLICY_DENIED", policy_reason)
+
             rpc_params = {k: v for k, v in cleaned_args.items() if k != "host_id"}
+            cap_token = self.capability_signer.issue_token(
+                host_id=host_id,
+                scope="read_only",
+                method=tool_name,
+                operator=actor,
+                cmd_sha256="",
+            )
+
             try:
                 rpc_resp = await self.agent_manager.call_agent(
                     host_id,
                     method=tool_name,
                     params=rpc_params,
+                    capability_token=cap_token,
                     require_auth=True,
                 )
             except UnauthorizedHostError as exc:
@@ -616,7 +756,7 @@ class MCPServer:
                 )
                 return _tool_error_result(
                     "HOST_UNAUTHORIZED",
-                    "Unauthorized: target host does not have an active authorization session.",
+                    "Unauthorized: target host is not authorized.",
                 )
             except HostOfflineError as exc:
                 await asyncio.to_thread(
@@ -653,6 +793,41 @@ class MCPServer:
                 return _tool_error_result("AGENT_RPC_ERROR", "Endpoint RPC execution failed.")
 
             raw_data = rpc_resp.get("data", {})
+
+            # Upgrade 3: Multimodal ImageContent for screenshot responses
+            if (
+                tool_name in {"capture_screen", "capture_error_window_ocr"}
+                and isinstance(raw_data, dict)
+                and isinstance(raw_data.get("image_base64"), str)
+                and raw_data["image_base64"].strip()
+            ):
+                image_b64 = raw_data["image_base64"].strip()
+                mime_type = str(raw_data.get("mime_type") or "image/jpeg").strip()
+                meta_obj = {k: v for k, v in raw_data.items() if k != "image_base64"}
+                redacted_meta, count_obj = redact_data(meta_obj)
+                serialized_meta = json.dumps(redacted_meta, ensure_ascii=False)
+                second_pass = redact_text(serialized_meta)
+                total_redactions = count_obj + second_pass.redaction_count
+                wrapped_meta = wrap_untrusted("capture_screen", second_pass.text)
+
+                await asyncio.to_thread(
+                    self.audit.log_event,
+                    actor=actor,
+                    action="mcp_tool_call",
+                    host_id=host_id,
+                    tool_or_runbook=tool_name,
+                    status="OK",
+                    redaction_count=total_redactions,
+                    details={"params": rpc_params, "mime_type": mime_type, "image_bytes_b64": len(image_b64)},
+                )
+                return {
+                    "content": [
+                        {"type": "text", "text": wrapped_meta},
+                        {"type": "image", "data": image_b64, "mimeType": mime_type},
+                    ],
+                    "isError": False,
+                }
+
             redacted_obj, count_obj = redact_data(raw_data)
             serialized = (
                 redacted_obj
@@ -679,7 +854,7 @@ class MCPServer:
                 "isError": False,
             }
 
-        # 3. 4 whitelist proposal tools -> ONLY create PENDING proposal, NEVER execute
+        # 2. Proposal tools -> ONLY create PENDING proposal, NEVER execute directly
         if tool_name in PROPOSAL_TOOL_TO_RUNBOOK:
             runbook_id = PROPOSAL_TOOL_TO_RUNBOOK[tool_name]
             host_id = str(arguments.get("host_id") or "").strip()
@@ -687,6 +862,24 @@ class MCPServer:
             runbook_params = {
                 k: v for k, v in arguments.items() if k not in {"host_id", "reason"}
             }
+
+            # L3 redline hard-block check before creating exec_shell proposal
+            if tool_name == "propose_shell_command":
+                raw_cmd = runbook_params.get("command")
+                if isinstance(raw_cmd, str):
+                    blocked_reason = check_hard_blocked(raw_cmd)
+                    if blocked_reason is not None:
+                        await asyncio.to_thread(
+                            self.audit.log_event,
+                            actor=actor,
+                            action="proposal_hard_blocked",
+                            host_id=host_id or None,
+                            tool_or_runbook=runbook_id,
+                            status="DENIED",
+                            details={"reason": blocked_reason, "command": raw_cmd},
+                        )
+                        return _tool_error_result("SHELL_HARD_BLOCKED", blocked_reason)
+
             try:
                 proposal = await asyncio.to_thread(
                     self.runbook_engine.create_proposal,
@@ -706,7 +899,6 @@ class MCPServer:
                     status="DENIED",
                     details={"error": str(exc), "params": runbook_params},
                 )
-                # Normalized error without leaking internal whitelist or Pydantic internals
                 return _tool_error_result(
                     "INVALID_PARAMETERS",
                     "Runbook parameter validation failed.",

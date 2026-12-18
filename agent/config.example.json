@@ -1,6 +1,7 @@
 {
   "hub_url": "wss://ops-hub.internal.lan:8443/ws/agent",
   "agent_token": "replace-with-strong-agent-token",
+  "hub_ed25519_public_key": "replace-with-base64-or-pem-path-of-hub-ed25519-pubkey",
   "tls": {
     "ca_cert": "certs/ca.crt",
     "client_cert": "certs/agent.crt",

@@ -489,5 +489,211 @@ def test_cli_dry_run_exit_zero(capsys: pytest.CaptureFixture[str]) -> None:
     assert "prop-dryrun-001" in captured
 
 
+
+def test_hub_client_parses_mcp_image_content() -> None:
+    """验证 HubMCPClient.call_tool 正确解析 MCP ImageContent，并将图片与文本分离。"""
+    fake_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgc="
+
+    def mcp_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "content": [
+                        {"type": "text", "text": "captured screen on pc-mes-001 (1280x720)"},
+                        {"type": "image", "data": fake_b64, "mimeType": "image/jpeg"},
+                    ],
+                    "isError": False,
+                },
+            },
+        )
+
+    client = oc.HubMCPClient(
+        hub_url="http://hub.lan:8000",
+        http_client=httpx.Client(transport=httpx.MockTransport(mcp_handler)),
+    )
+    res = client.call_tool("capture_screen", {"host_id": "pc-mes-001"})
+    assert res.is_error is False
+    assert "captured screen on pc-mes-001" in res.text
+    assert fake_b64 not in res.text
+    assert len(res.images) == 1
+    assert res.images[0].mime_type == "image/jpeg"
+    assert res.images[0].data == fake_b64
+
+
+def test_multimodal_image_content_passthrough_to_llm() -> None:
+    """验证默认多模态模式下，MCP ImageContent 被封装为 OpenAI image_url 并透传给本地多模态模型。"""
+    fake_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    captured_llm_payloads: list[dict[str, Any]] = []
+
+    def mcp_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        if method == "initialize":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"ok": True}})
+        if method == "notifications/initialized":
+            return httpx.Response(200, json={"ok": True})
+        if method == "tools/list":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": body["id"], "result": {"tools": oc.DRY_RUN_MCP_TOOLS}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {
+                    "content": [
+                        {"type": "text", "text": "ERP 客户端报错弹窗截图"},
+                        {"type": "image", "data": fake_b64, "mimeType": "image/jpeg"},
+                    ],
+                    "isError": False,
+                },
+            },
+        )
+
+    turn = {"n": 0}
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_llm_payloads.append(body)
+        turn["n"] += 1
+        if turn["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_img_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "capture_screen",
+                                            "arguments": json.dumps({"host_id": "pc-erp-01"}),
+                                        },
+                                    }
+                                ],
+                            }
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": "已识别弹窗报错为数据库连接超时。"}}]},
+        )
+
+    mcp_client = oc.HubMCPClient(
+        hub_url="http://hub.lan:8000",
+        http_client=httpx.Client(transport=httpx.MockTransport(mcp_handler)),
+    )
+    llm_client = oc.OpenAICompatibleLLMClient(
+        base_url="http://vllm.lan:8001/v1",
+        model="Qwen2.5-VL-32B-Instruct",
+        http_client=httpx.Client(transport=httpx.MockTransport(llm_handler)),
+    )
+    copilot = oc.OpsCopilot(mcp_client=mcp_client, llm_client=llm_client, vision_enabled=True)
+    result = copilot.run("查看 pc-erp-01 当前报错画面")
+
+    assert result.turns_used == 2
+    assert result.tool_trace[0].image_count == 1
+    assert "数据库连接超时" in result.answer
+
+    # 验证第 2 轮发送给多模态模型的 tool 消息包含 text + image_url 数组
+    turn2_messages = captured_llm_payloads[1]["messages"]
+    tool_msg = next(m for m in turn2_messages if m.get("role") == "tool")
+    assert isinstance(tool_msg["content"], list)
+    assert tool_msg["content"][0]["type"] == "text"
+    assert oc.UNTRUSTED_OPEN_TAG in tool_msg["content"][0]["text"]
+    assert oc.UNTRUSTED_CLOSE_TAG in tool_msg["content"][0]["text"]
+    assert tool_msg["content"][1] == {
+        "type": "image_url",
+        "image_url": {"url": f"data:image/jpeg;base64,{fake_b64}"},
+    }
+
+
+def test_no_vision_flag_degrades_image_content_to_text() -> None:
+    """验证 --no-vision 开关在纯文本模型下省略 image_url 并降级为带提示的纯文本消息。"""
+    parser = oc.build_arg_parser()
+    assert parser.parse_args([]).no_vision is False
+    assert parser.parse_args(["--no-vision"]).no_vision is True
+
+    fake_b64 = "/9j/4AAQSkZJRgABAQAAAQABAAD/"
+
+    class ImageMCP:
+        def initialize(self) -> dict[str, Any]:
+            return {"ok": True}
+
+        def list_tools(self) -> list[dict[str, Any]]:
+            return list(oc.DRY_RUN_MCP_TOOLS)
+
+        def call_tool(self, name: str, arguments: dict[str, Any]) -> oc.MCPToolResult:
+            return oc.MCPToolResult(
+                tool_name=name,
+                text="屏幕截图完成",
+                images=[oc.MCPImageContent(data=fake_b64, mime_type="image/jpeg")],
+            )
+
+    class CaptureLLM:
+        def __init__(self) -> None:
+            self.step = 0
+            self.seen_messages: list[list[dict[str, Any]]] = []
+
+        def chat_completions(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+        ) -> dict[str, Any]:
+            self.step += 1
+            self.seen_messages.append(list(messages))
+            if self.step == 1:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": "call_nv_1",
+                            "type": "function",
+                            "function": {
+                                "name": "capture_screen",
+                                "arguments": json.dumps({"host_id": "pc-oa-01"}),
+                            },
+                        }
+                    ],
+                }
+            return {"role": "assistant", "content": "已按纯文本降级模式继续排查。"}
+
+    llm = CaptureLLM()
+    copilot = oc.OpsCopilot(mcp_client=ImageMCP(), llm_client=llm, vision_enabled=False)
+    result = copilot.run("查看 pc-oa-01 现场画面")
+
+    assert result.turns_used == 2
+    assert result.tool_trace[0].image_count == 1
+
+    turn2_messages = llm.seen_messages[1]
+    tool_msg = next(m for m in turn2_messages if m.get("role") == "tool")
+    assert isinstance(tool_msg["content"], str)
+    assert oc.UNTRUSTED_OPEN_TAG in tool_msg["content"]
+    assert oc.UNTRUSTED_CLOSE_TAG in tool_msg["content"]
+    assert "--no-vision" in tool_msg["content"]
+    assert "image/jpeg" in tool_msg["content"]
+    assert fake_b64 not in tool_msg["content"]
+
+
+def test_system_prompt_includes_multimodal_and_shell_guidance() -> None:
+    """验证默认系统提示词包含 capture_screen、exec_readonly_shell 与 propose_shell_command 引导。"""
+    assert "capture_screen" in oc.DEFAULT_SYSTEM_PROMPT
+    assert "exec_readonly_shell" in oc.DEFAULT_SYSTEM_PROMPT
+    assert "propose_shell_command" in oc.DEFAULT_SYSTEM_PROMPT
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main(["-v", __file__]))

@@ -644,3 +644,177 @@ func TestSanitizeURLForLogAndJitteredBackoff(t *testing.T) {
 		}
 	}
 }
+
+func TestWSClientSubmitDiagRequest(t *testing.T) {
+	sessions := auth.NewSessionManager(15*time.Minute, nil)
+	cfg := config.Default()
+	cfg.HostID = "node-diag"
+	cfg.HeartbeatIntervalSec = 30
+
+	// 1. Not connected yet -> error
+	unconnected := NewClient(cfg, sessions, nil, nil)
+	if _, err := unconnected.SubmitDiagRequest(context.Background(), "ERP 无响应", "zhangsan"); err == nil {
+		t.Fatal("expected error when calling SubmitDiagRequest while disconnected")
+	}
+	// Empty symptom -> error
+	if _, err := unconnected.SubmitDiagRequest(context.Background(), "   ", "zhangsan"); err == nil {
+		t.Fatal("expected error when symptom is empty")
+	}
+
+	readyCh := make(chan struct{})
+	hubErrCh := make(chan error, 1)
+
+	wsURL, closeHub := startMockHub(t, func(req *http.Request, conn net.Conn, br *bufio.Reader) {
+		// Read initial register + session_update
+		if _, err := serverReadText(br); err != nil {
+			hubErrCh <- err
+			return
+		}
+		if _, err := serverReadText(br); err != nil {
+			hubErrCh <- err
+			return
+		}
+		close(readyCh)
+
+		// Request 1: expect valid diag_request -> reply ok=true with ticket_id
+		raw1, err := serverReadText(br)
+		if err != nil {
+			hubErrCh <- err
+			return
+		}
+		var dreq1 DiagRequestMessage
+		if err := json.Unmarshal(raw1, &dreq1); err != nil {
+			hubErrCh <- err
+			return
+		}
+		if dreq1.Type != "diag_request" || dreq1.HostID != "node-diag" || dreq1.Symptom != "ERP 点击保存无响应" || dreq1.Reporter != "zhangsan" {
+			hubErrCh <- fmt.Errorf("unexpected diag_request #1: %+v", dreq1)
+			return
+		}
+		ack1, _ := json.Marshal(DiagRequestAck{
+			Type:     "diag_request_ack",
+			OK:       true,
+			TicketID: "diag-20261218-001",
+			Status:   "queued",
+		})
+		if err := serverWriteText(conn, ack1); err != nil {
+			hubErrCh <- err
+			return
+		}
+
+		// Request 2: concurrent callers (2 sequentialized requests)
+		for i := 0; i < 2; i++ {
+			raw, err := serverReadText(br)
+			if err != nil {
+				hubErrCh <- err
+				return
+			}
+			var dreq DiagRequestMessage
+			if err := json.Unmarshal(raw, &dreq); err != nil || dreq.Type != "diag_request" {
+				hubErrCh <- fmt.Errorf("unexpected concurrent diag_request: %s", string(raw))
+				return
+			}
+			ack, _ := json.Marshal(DiagRequestAck{
+				Type:     "diag_request_ack",
+				OK:       true,
+				TicketID: fmt.Sprintf("diag-conc-%d", i+1),
+				Status:   "queued",
+			})
+			if err := serverWriteText(conn, ack); err != nil {
+				hubErrCh <- err
+				return
+			}
+		}
+
+		// Request 3: Hub rejects with ok=false
+		if _, err := serverReadText(br); err != nil {
+			hubErrCh <- err
+			return
+		}
+		ackErr, _ := json.Marshal(DiagRequestAck{
+			Type:  "diag_request_ack",
+			OK:    false,
+			Error: "rate_limited",
+		})
+		if err := serverWriteText(conn, ackErr); err != nil {
+			hubErrCh <- err
+			return
+		}
+
+		// Request 4: Hub does not reply -> client times out
+		if _, err := serverReadText(br); err != nil {
+			hubErrCh <- err
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
+		hubErrCh <- nil
+	})
+	defer closeHub()
+
+	cfg.HubURL = wsURL
+	client := NewClient(cfg, sessions, nil, nil)
+	client.SetDiagRequestTimeout(150 * time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		_ = client.Run(ctx)
+	}()
+
+	select {
+	case <-readyCh:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for mock hub connection")
+	}
+
+	// 2. Normal diag_request succeeds
+	ticketID, err := client.SubmitDiagRequest(ctx, "ERP 点击保存无响应", "zhangsan")
+	if err != nil {
+		t.Fatalf("SubmitDiagRequest failed: %v", err)
+	}
+	if ticketID != "diag-20261218-001" {
+		t.Fatalf("unexpected ticket_id: got %q, want %q", ticketID, "diag-20261218-001")
+	}
+
+	// 3. Concurrent thread-safe SubmitDiagRequest calls both succeed cleanly
+	var wg sync.WaitGroup
+	concErrs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			tid, err := client.SubmitDiagRequest(ctx, fmt.Sprintf("并发故障 #%d", idx), "emp")
+			if err != nil {
+				concErrs <- err
+				return
+			}
+			if !strings.HasPrefix(tid, "diag-conc-") {
+				concErrs <- fmt.Errorf("unexpected concurrent ticket_id: %q", tid)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(concErrs)
+	for err := range concErrs {
+		t.Fatalf("concurrent SubmitDiagRequest error: %v", err)
+	}
+
+	// 4. Hub rejection returns error
+	if _, err := client.SubmitDiagRequest(ctx, "网络抖动", "zhangsan"); err == nil || !strings.Contains(err.Error(), "rate_limited") {
+		t.Fatalf("expected rate_limited error, got: %v", err)
+	}
+
+	// 5. Timeout waiting for diag_request_ack
+	if _, err := client.SubmitDiagRequest(ctx, "超时测试", "zhangsan"); err == nil || !strings.Contains(err.Error(), "deadline exceeded") {
+		t.Fatalf("expected timeout error, got: %v", err)
+	}
+
+	select {
+	case err := <-hubErrCh:
+		if err != nil {
+			t.Fatalf("mock hub verification failed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for mock hub completion")
+	}
+}

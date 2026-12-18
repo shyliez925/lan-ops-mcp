@@ -3,16 +3,17 @@
 # 对应加载模块: hub/config.py (可通过环境变量 OPS_HUB_CONFIG 指定路径)
 #
 # 环境变量覆盖说明（同名环境变量优先级高于本 YAML 文件）：
-#   - OPS_HUB_CONFIG       : 配置文件路径（默认读取该路径 YAML）
-#   - OPS_HUB_HOST         : 覆盖 host 监听地址（例如内网管理网卡 IP 10.10.20.100）
-#   - OPS_HUB_PORT         : 覆盖 port 监听端口（默认 8443）
-#   - OPS_HUB_DEV_MODE     : 覆盖 dev_mode（生产必须为 false）
-#   - OPS_HUB_MTLS_ENABLED : 覆盖 mtls_enabled（生产必须为 true）
-#   - OPS_HUB_SSL_CERTFILE : 覆盖 ssl_certfile 路径
-#   - OPS_HUB_SSL_KEYFILE  : 覆盖 ssl_keyfile 路径
-#   - OPS_HUB_SSL_CA_CERTS : 覆盖 ssl_ca_certs 路径
-#   - OPS_HUB_DB_PATH      : 覆盖 db_path（SQLite 数据库路径）
-#   - OPS_HUB_RPC_TIMEOUT  : 覆盖 rpc_timeout_seconds
+#   - OPS_HUB_CONFIG                   : 配置文件路径（默认读取该路径 YAML）
+#   - OPS_HUB_HOST                     : 覆盖 host 监听地址（例如内网管理网卡 IP 10.10.20.100）
+#   - OPS_HUB_PORT                     : 覆盖 port 监听端口（默认 8443）
+#   - OPS_HUB_DEV_MODE                 : 覆盖 dev_mode（生产必须为 false）
+#   - OPS_HUB_MTLS_ENABLED             : 覆盖 mtls_enabled（生产必须为 true）
+#   - OPS_HUB_SSL_CERTFILE             : 覆盖 ssl_certfile 路径
+#   - OPS_HUB_SSL_KEYFILE              : 覆盖 ssl_keyfile 路径
+#   - OPS_HUB_SSL_CA_CERTS             : 覆盖 ssl_ca_certs 路径
+#   - OPS_HUB_ED25519_PRIVATE_KEY_PATH : 覆盖 ed25519_private_key_path 路径
+#   - OPS_HUB_DB_PATH                  : 覆盖 db_path（SQLite 数据库路径）
+#   - OPS_HUB_RPC_TIMEOUT              : 覆盖 rpc_timeout_seconds
 #
 # 部署约束：
 #   - 必须以单进程单 worker（workers=1）运行，确保 SQLite WAL 审计哈希链原子性与
@@ -30,7 +31,7 @@ port: 8443
 dev_mode: false
 
 # ------------------------------------------------------------------------------
-# mTLS 双向认证配置（由 deploy/scripts/gen_mtls_certs.sh 生成至 certs/hub/）
+# mTLS 双向认证 + Ed25519 能力签名私钥配置（由 deploy/scripts/gen_mtls_certs.sh 生成至 certs/hub/）
 # 严禁在 Hub 宿主机或容器中存放 ca/ (含 ca.key) 或 agents/ 目录
 # ------------------------------------------------------------------------------
 mtls_enabled: true
@@ -38,11 +39,17 @@ ssl_certfile: "/etc/lan-ops-mcp/certs/hub.crt"
 ssl_keyfile: "/etc/lan-ops-mcp/certs/hub.key"
 ssl_ca_certs: "/etc/lan-ops-mcp/certs/ca.crt"
 
+# Hub Ed25519 能力令牌签名私钥（0600 权限，仅放 Hub 侧，绝不下发至端侧 Agent）
+# 用于签发：
+#   1) 只读能力令牌（用于 L1 只读 Shell 与 capture_screen 现场截图）
+#   2) 绑定目标命令 SHA-256 哈希的一次性写令牌（IT 管理员审批 L2 exec_shell 提案后签发）
+ed25519_private_key_path: "/etc/lan-ops-mcp/certs/hub_ed25519.key"
+
 # ------------------------------------------------------------------------------
 # RBAC API Key 权限矩阵
 # 支持角色:
-#   - mcp_client : 私有模型 / Copilot 网关调用 MCP 工具（受四道安全红线约束）
-#   - it_admin   : 运维管理员，可在 Web 控制台登录查看主机、审批变更提案、查看审计链
+#   - mcp_client : 私有模型 / Copilot 网关调用 MCP 工具（受分级 Shell 与审批红线约束）
+#   - it_admin   : 运维管理员，可在 Web 控制台登录查看纳管主机、审批变更与 L2 Shell 提案、查看审计链
 #   - auditor    : 安全审计员，仅允许只读查询审计日志与哈希链完整性校验
 # 上线前请务必使用 `openssl rand -hex 24` 替换下方示例密钥
 # ------------------------------------------------------------------------------
@@ -59,6 +66,7 @@ api_keys:
 
 # ------------------------------------------------------------------------------
 # 端侧 Agent 主机独立接入令牌（host_id -> token，与 mTLS 证书 CN 双重绑定校验）
+# 终端安装并完成 mTLS + agent_token 建连后即进入“安装即纳管（Managed）”状态
 # 每台主机应使用 `openssl rand -hex 32` 生成独立高熵令牌，并与端侧 agent.yaml 的 agent_token 一致
 # ------------------------------------------------------------------------------
 agent_tokens:
@@ -87,11 +95,11 @@ redaction:
   redact_audit_payload: true
 
 # ------------------------------------------------------------------------------
-# 12 个 MCP 工具访问策略（8 只读诊断工具 + 4 白名单变更提案工具）
+# MCP 工具访问策略（只读诊断 / L1 只读 Shell / 多模态截图 + 受控变更与 L2 Shell 提案）
 # 工具名与 hub/mcp_server.py 严格一致
 # ------------------------------------------------------------------------------
 tool_policies:
-  # 一、只读诊断与取证（8 个）
+  # 一、只读诊断、L1 只读 Shell 与多模态截图（凭 Hub Ed25519 只读能力令牌执行）
   list_authorized_hosts:
     enabled: true
     risk_level: "read_only"
@@ -124,7 +132,15 @@ tool_policies:
     enabled: true
     risk_level: "read_only"
     requires_approval: false
-  # 二、受控自愈提案（4 个：模型仅提交提案，必须经管理员审批后下发）
+  capture_screen:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  exec_readonly_shell:
+    enabled: true
+    risk_level: "read_only"
+    requires_approval: false
+  # 二、受控自愈与 L2 Shell 提案（模型仅提交提案，须经 IT 管理员审批后签发一次性写令牌下发）
   propose_restart_service:
     enabled: true
     risk_level: "high_risk"
@@ -141,17 +157,22 @@ tool_policies:
     enabled: true
     risk_level: "low_risk"
     requires_approval: true
+  propose_shell_command:
+    enabled: true
+    risk_level: "high_risk"
+    requires_approval: true
 
 # ------------------------------------------------------------------------------
-# 4 个受控自愈 Runbook 强白名单策略（与 hub/config.py RunbookPolicy 字段完全对齐）
-# 安全红线：所有变更/执行类 Runbook 统一强制 requires_user_approval: true
+# 受控自愈与 L2 Shell 剧本策略（与 hub/config.py RunbookPolicy 对齐）
+# 说明：采用“安装即纳管 + IT 管理员审批 + 绑定命令哈希的一次性 Ed25519 写令牌”模式，
+#       无需终端员工现场点击确认；L3 高危禁区命令由网关与端侧双重硬拦截。
 # ------------------------------------------------------------------------------
 runbooks:
   restart_service:
     runbook_id: "restart_service"
     description: "重启端侧白名单内的企业信息化客户端或外设服务"
     high_risk: true
-    requires_user_approval: true
+    requires_user_approval: false
     allowed_params:
       service_id:
         - "Spooler"
@@ -171,7 +192,7 @@ runbooks:
     runbook_id: "network_repair"
     description: "执行预定义的内网网络自愈动作（刷新 DNS、重置代理、重挂共享盘）"
     high_risk: false
-    requires_user_approval: true
+    requires_user_approval: false
     allowed_params:
       action:
         - "flush_dns"
@@ -182,7 +203,7 @@ runbooks:
     runbook_id: "clear_client_cache"
     description: "清理白名单企业桌面客户端本地缓存（默认保留登录态）"
     high_risk: false
-    requires_user_approval: true
+    requires_user_approval: false
     allowed_params:
       app_id:
         - "erp"
@@ -197,7 +218,7 @@ runbooks:
     runbook_id: "collect_diag_bundle"
     description: "采集只读脱敏诊断包用于离线排查"
     high_risk: false
-    requires_user_approval: true
+    requires_user_approval: false
     allowed_params:
       scope:
         - "basic"
@@ -207,3 +228,18 @@ runbooks:
       max_age_hours:
         min: 1
         max: 168
+
+  exec_shell:
+    runbook_id: "exec_shell"
+    description: "L2 受控变更 Shell：IT 管理员逐字核对完整命令并审批后，签发绑定命令 SHA-256 哈希的一次性 Ed25519 写令牌下发执行"
+    high_risk: true
+    requires_user_approval: false
+    allowed_params:
+      shell:
+        - "powershell"
+        - "cmd"
+        - "bash"
+        - "sh"
+      timeout_seconds:
+        min: 1
+        max: 300

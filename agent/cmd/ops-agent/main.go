@@ -22,10 +22,11 @@ import (
 func main() {
 	configPath := flag.String("config", "", "Path to JSON or YAML configuration file")
 	hubURL := flag.String("hub", "", "Override Ops-MCP Hub WebSocket URL (ws:// or wss://)")
+	hubPubKey := flag.String("hub-pubkey", "", "Override Hub Ed25519 public key (base64 or PEM path)")
 	hostID := flag.String("host-id", "", "Override host_id registered with Hub")
 	dept := flag.String("dept", "", "Override department name")
 	localAddr := flag.String("local-addr", "", "Override loopback local control address (default 127.0.0.1:19876)")
-	autoAuthorize := flag.Bool("auto-authorize", false, "Test mode only: automatically grant a 15-minute authorization session on startup")
+	autoAuthorize := flag.Bool("auto-authorize", false, "Legacy test mode only: automatically grant a 15-minute local session on startup")
 	showVersion := flag.Bool("version", false, "Print ops-agent version and exit")
 	flag.Parse()
 
@@ -49,6 +50,9 @@ func main() {
 
 	if *hubURL != "" {
 		cfg.HubURL = *hubURL
+	}
+	if *hubPubKey != "" {
+		cfg.HubEd25519PublicKey = *hubPubKey
 	}
 	if *hostID != "" {
 		cfg.HostID = *hostID
@@ -84,24 +88,36 @@ func main() {
 	}
 
 	client := wsclient.NewClient(cfg, sessions, dispatchRPC, logger)
-	sessions.SetOnChange(func(ev auth.UpdateEvent) {
-		logger.Printf("local authorization updated: action=%s user=%s", ev.Action, ev.User)
-		client.NotifySessionUpdate(ev)
-	})
+	sessions.SetDiagRequestHandler(client.SubmitDiagRequest)
+
+	if strings.TrimSpace(cfg.HubEd25519PublicKey) != "" {
+		verifier, err := auth.NewCapabilityVerifier(cfg.HubEd25519PublicKey, cfg.HostID)
+		if err != nil {
+			logger.Fatalf("failed to initialize Hub Ed25519 capability verifier: %v", err)
+		}
+		client.SetCapabilityVerifier(verifier)
+		logger.Printf("managed-on-install mode enabled: verifying Hub Ed25519 capability tokens for host_id=%s (no local popup authorization required)", cfg.HostID)
+	} else {
+		// Legacy local employee authorization mode (only when hub_ed25519_public_key is not configured).
+		sessions.SetOnChange(func(ev auth.UpdateEvent) {
+			logger.Printf("local authorization updated: action=%s user=%s", ev.Action, ev.User)
+			client.NotifySessionUpdate(ev)
+		})
+
+		if *autoAuthorize {
+			snap, err := sessions.Grant("auto-test-user", ttl)
+			if err != nil {
+				logger.Fatalf("auto-authorize failed: %v", err)
+			}
+			logger.Printf("[TEST MODE] auto-authorized session_hint=%s expires_at=%s", snap.SessionHint(), snap.ExpiresAtRFC3339())
+		}
+	}
 
 	_, ln, err := sessions.StartLocalControlServer(ctx, cfg.LocalControlAddr)
 	if err != nil {
 		logger.Fatalf("failed to start local control server: %v", err)
 	}
-	logger.Printf("local employee authorization control listening on http://%s", ln.Addr().String())
-
-	if *autoAuthorize {
-		snap, err := sessions.Grant("auto-test-user", ttl)
-		if err != nil {
-			logger.Fatalf("auto-authorize failed: %v", err)
-		}
-		logger.Printf("[TEST MODE] auto-authorized session_hint=%s expires_at=%s", snap.SessionHint(), snap.ExpiresAtRFC3339())
-	}
+	logger.Printf("local control server listening on http://%s", ln.Addr().String())
 
 	if err := client.Run(ctx); err != nil && err != context.Canceled {
 		logger.Fatalf("hub client exited with error: %v", err)

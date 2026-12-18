@@ -1,7 +1,6 @@
 package diag
 
 import (
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -209,7 +208,7 @@ func TestReadAppConfigRedactionMultilineYAMLAndPEM(t *testing.T) {
 	}
 }
 
-func TestQueryWindowsEventsAndOCRLocalOnlyConfirmation(t *testing.T) {
+func TestQueryWindowsEvents(t *testing.T) {
 	sessions := auth.NewSessionManager(15*time.Minute, nil)
 	ins := NewInspector(config.Default(), sessions)
 
@@ -219,24 +218,5 @@ func TestQueryWindowsEventsAndOCRLocalOnlyConfirmation(t *testing.T) {
 	}
 	if evRes.LogName != "Application" || evRes.QueryWindowMinutes != 15 {
 		t.Fatalf("unexpected events result: %+v", evRes)
-	}
-
-	// Attempting to bypass via RPC user_confirmed=true MUST fail
-	if _, err := ins.Dispatch("capture_error_window_ocr", json.RawMessage(`{"user_confirmed":true}`)); err == nil {
-		t.Fatal("expected RPC user_confirmed=true bypass to be rejected")
-	}
-
-	// OCR with local confirmation succeeds once
-	sessions.SetOCRConfirmed(true)
-	ocrRes, err := ins.CaptureErrorWindowOCR(CaptureOCRParams{})
-	if err != nil {
-		t.Fatalf("expected OCR capture with local confirmation to succeed, got: %v", err)
-	}
-	if !ocrRes.Confirmed {
-		t.Fatalf("expected confirmed=true, got %+v", ocrRes)
-	}
-	// One-time flag should be consumed
-	if _, err := ins.CaptureErrorWindowOCR(CaptureOCRParams{}); err == nil {
-		t.Fatal("expected one-time OCR confirmation to be consumed")
 	}
 }

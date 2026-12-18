@@ -7,12 +7,14 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -22,11 +24,12 @@ import (
 )
 
 const (
-	defaultMaxConcurrentRPC = 8
-	defaultRPCTimeout       = 30 * time.Second
-	minHealthyConnDuration  = 10 * time.Second
-	initialReconnectBackoff = 1 * time.Second
-	maxReconnectBackoff     = 30 * time.Second
+	defaultMaxConcurrentRPC   = 8
+	defaultRPCTimeout         = 130 * time.Second
+	defaultDiagRequestTimeout = 10 * time.Second
+	minHealthyConnDuration    = 10 * time.Second
+	initialReconnectBackoff   = 1 * time.Second
+	maxReconnectBackoff       = 30 * time.Second
 )
 
 // RPCHandler dispatches validated RPC requests to diag or runbook implementations.
@@ -61,14 +64,32 @@ type SessionUpdateMessage struct {
 	Seq       uint64 `json:"seq"`
 }
 
+// DiagRequestMessage represents a client-initiated one-click AI diagnostic request sent to Ops-MCP Hub.
+type DiagRequestMessage struct {
+	Type     string `json:"type"`
+	HostID   string `json:"host_id"`
+	Symptom  string `json:"symptom"`
+	Reporter string `json:"reporter"`
+}
+
+// DiagRequestAck represents the Hub acknowledgement for a client-initiated diag_request.
+type DiagRequestAck struct {
+	Type     string `json:"type"`
+	OK       bool   `json:"ok"`
+	TicketID string `json:"ticket_id,omitempty"`
+	Status   string `json:"status,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
 // RPCRequest represents an inbound command from Ops-MCP Hub.
 type RPCRequest struct {
-	Type         string          `json:"type"`
-	ReqID        string          `json:"req_id"`
-	Method       string          `json:"method"`
-	Params       json.RawMessage `json:"params"`
-	SessionID    string          `json:"session_id"`
-	SessionToken string          `json:"session_token,omitempty"` // backward compatibility
+	Type            string          `json:"type"`
+	ReqID           string          `json:"req_id"`
+	Method          string          `json:"method"`
+	Params          json.RawMessage `json:"params"`
+	SessionID       string          `json:"session_id,omitempty"`
+	SessionToken    string          `json:"session_token,omitempty"` // backward compatibility
+	CapabilityToken string          `json:"capability_token,omitempty"`
 }
 
 // RPCResponse represents the outbound execution result returned to Ops-MCP Hub.
@@ -84,32 +105,58 @@ type RPCResponse struct {
 type Client struct {
 	cfg      *config.Config
 	sessions *auth.SessionManager
+	verifier *auth.CapabilityVerifier
+	verErr   error
 	handler  RPCHandler
 	logger   *log.Logger
 
 	connMu     sync.RWMutex
 	active     *wsConn
+	activeDone chan struct{}
 	updateCh   chan auth.UpdateEvent
 	seq        uint64
 	rpcSem     chan struct{}
 	rpcTimeout time.Duration
+
+	diagReqSem     chan struct{}
+	diagAckMu      sync.Mutex
+	diagAckCh      chan DiagRequestAck
+	diagReqTimeout time.Duration
 }
 
 // NewClient constructs a Hub WebSocket client.
+// When cfg.HubEd25519PublicKey is set, the client operates in managed-on-install mode
+// using Ed25519 capability token verification without requiring local employee popup authorization.
 func NewClient(cfg *config.Config, sessions *auth.SessionManager, handler RPCHandler, logger *log.Logger) *Client {
 	if logger == nil {
 		logger = log.New(os.Stdout, "[wsclient] ", log.LstdFlags)
 	}
 	c := &Client{
-		cfg:        cfg,
-		sessions:   sessions,
-		handler:    handler,
-		logger:     logger,
-		updateCh:   make(chan auth.UpdateEvent, 16),
-		rpcSem:     make(chan struct{}, defaultMaxConcurrentRPC),
-		rpcTimeout: defaultRPCTimeout,
+		cfg:            cfg,
+		sessions:       sessions,
+		handler:        handler,
+		logger:         logger,
+		updateCh:       make(chan auth.UpdateEvent, 16),
+		rpcSem:         make(chan struct{}, defaultMaxConcurrentRPC),
+		rpcTimeout:     defaultRPCTimeout,
+		diagReqSem:     make(chan struct{}, 1),
+		diagReqTimeout: defaultDiagRequestTimeout,
+	}
+	if cfg != nil && strings.TrimSpace(cfg.HubEd25519PublicKey) != "" {
+		v, err := auth.NewCapabilityVerifier(cfg.HubEd25519PublicKey, cfg.HostID)
+		if err != nil {
+			c.verErr = err
+		} else {
+			c.verifier = v
+		}
 	}
 	return c
+}
+
+// SetCapabilityVerifier injects a pre-constructed Ed25519 capability token verifier.
+func (c *Client) SetCapabilityVerifier(v *auth.CapabilityVerifier) {
+	c.verifier = v
+	c.verErr = nil
 }
 
 // SetRPCTimeout overrides the per-RPC execution timeout (intended for unit tests).
@@ -119,8 +166,101 @@ func (c *Client) SetRPCTimeout(d time.Duration) {
 	}
 }
 
+// SetDiagRequestTimeout overrides the diag_request_ack wait timeout (intended for unit tests).
+func (c *Client) SetDiagRequestTimeout(d time.Duration) {
+	if d > 0 {
+		c.diagAckMu.Lock()
+		c.diagReqTimeout = d
+		c.diagAckMu.Unlock()
+	}
+}
+
 func (c *Client) nextSeq() uint64 {
 	return atomic.AddUint64(&c.seq, 1)
+}
+
+// SubmitDiagRequest sends a client-initiated diag_request over the active WebSocket connection
+// and waits up to 10 seconds for the Hub's diag_request_ack response.
+func (c *Client) SubmitDiagRequest(ctx context.Context, symptom, reporter string) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	symptom = strings.TrimSpace(symptom)
+	if symptom == "" {
+		return "", errors.New("symptom is required")
+	}
+	reporter = strings.TrimSpace(reporter)
+	if reporter == "" {
+		reporter = "local-employee"
+	}
+
+	c.diagAckMu.Lock()
+	timeout := c.diagReqTimeout
+	c.diagAckMu.Unlock()
+	if timeout <= 0 {
+		timeout = defaultDiagRequestTimeout
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Serialize in-flight diag_request calls so each ack matches its sender safely.
+	select {
+	case c.diagReqSem <- struct{}{}:
+		defer func() { <-c.diagReqSem }()
+	case <-reqCtx.Done():
+		return "", fmt.Errorf("diag_request canceled while waiting for active slot: %w", reqCtx.Err())
+	}
+
+	c.connMu.RLock()
+	conn := c.active
+	connDone := c.activeDone
+	c.connMu.RUnlock()
+	if conn == nil {
+		return "", errors.New("hub websocket is not connected")
+	}
+
+	ackCh := make(chan DiagRequestAck, 1)
+	c.diagAckMu.Lock()
+	c.diagAckCh = ackCh
+	c.diagAckMu.Unlock()
+	defer func() {
+		c.diagAckMu.Lock()
+		if c.diagAckCh == ackCh {
+			c.diagAckCh = nil
+		}
+		c.diagAckMu.Unlock()
+	}()
+
+	hostID := ""
+	if c.cfg != nil {
+		hostID = c.cfg.HostID
+	}
+	msg := DiagRequestMessage{
+		Type:     "diag_request",
+		HostID:   hostID,
+		Symptom:  symptom,
+		Reporter: reporter,
+	}
+	if err := c.sendJSON(conn, msg); err != nil {
+		return "", fmt.Errorf("send diag_request: %w", err)
+	}
+
+	select {
+	case ack := <-ackCh:
+		if !ack.OK {
+			errMsg := strings.TrimSpace(ack.Error)
+			if errMsg == "" {
+				errMsg = "hub rejected diag_request"
+			}
+			return "", errors.New(errMsg)
+		}
+		return ack.TicketID, nil
+	case <-connDone:
+		return "", errors.New("hub connection closed while awaiting diag_request_ack")
+	case <-reqCtx.Done():
+		return "", fmt.Errorf("await diag_request_ack: %w", reqCtx.Err())
+	}
 }
 
 // NotifySessionUpdate queues a local employee grant/revoke event to send to Hub.
@@ -199,6 +339,9 @@ func jitteredBackoff(base time.Duration) time.Duration {
 // Run maintains the reverse connection with jittered exponential backoff until ctx is canceled.
 // Backoff is only reset after a connection survives longer than 10 seconds.
 func (c *Client) Run(ctx context.Context) error {
+	if c.verErr != nil {
+		return fmt.Errorf("invalid hub_ed25519_public_key: %w", c.verErr)
+	}
 	tlsCfg, err := BuildTLSConfig(c.cfg.TLS)
 	if err != nil {
 		return err
@@ -262,19 +405,23 @@ func (c *Client) Run(ctx context.Context) error {
 }
 
 func (c *Client) serveConnection(ctx context.Context, conn *wsConn) error {
+	connDone := make(chan struct{})
 	c.connMu.Lock()
 	c.active = conn
+	c.activeDone = connDone
 	c.connMu.Unlock()
 	defer func() {
 		c.connMu.Lock()
 		if c.active == conn {
 			c.active = nil
+			c.activeDone = nil
 		}
 		c.connMu.Unlock()
+		close(connDone)
 		_ = conn.Close()
 	}()
 
-	// 1. Send register message immediately on connect
+	// 1. Send register message immediately on connect (managed-on-install: ready for Hub-signed RPCs immediately)
 	hostname, _ := os.Hostname()
 	reg := RegisterMessage{
 		Type:         "register",
@@ -298,30 +445,32 @@ func (c *Client) serveConnection(ctx context.Context, conn *wsConn) error {
 	}
 drained:
 
-	// Full-state session sync on every connect/reconnect to prevent missed grant/revoke events.
-	snap := c.sessions.Status()
-	syncMsg := SessionUpdateMessage{
-		Type:      "session_update",
-		HostID:    c.cfg.HostID,
-		Action:    "revoke",
-		SessionID: "",
-		ExpiresAt: "",
-		User:      snap.User,
-		Seq:       c.nextSeq(),
-	}
-	if snap.Authorized {
-		syncMsg.Action = "grant"
-		syncMsg.SessionID = snap.SessionToken
-		syncMsg.ExpiresAt = snap.ExpiresAtRFC3339()
-	}
-	if err := c.sendJSON(conn, syncMsg); err != nil {
-		return fmt.Errorf("send initial session_update: %w", err)
+	// In legacy session mode (no Ed25519 Hub public key configured), send initial session_update sync.
+	if c.verifier == nil && c.sessions != nil {
+		snap := c.sessions.Status()
+		syncMsg := SessionUpdateMessage{
+			Type:      "session_update",
+			HostID:    c.cfg.HostID,
+			Action:    "revoke",
+			SessionID: "",
+			ExpiresAt: "",
+			User:      snap.User,
+			Seq:       c.nextSeq(),
+		}
+		if snap.Authorized {
+			syncMsg.Action = "grant"
+			syncMsg.SessionID = snap.SessionToken
+			syncMsg.ExpiresAt = snap.ExpiresAtRFC3339()
+		}
+		if err := c.sendJSON(conn, syncMsg); err != nil {
+			return fmt.Errorf("send initial session_update: %w", err)
+		}
 	}
 
 	connCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	// 2. Heartbeat & session_update pump
+	// 2. Heartbeat & (optional legacy) session_update pump
 	hbSec := c.cfg.HeartbeatIntervalSec
 	if hbSec <= 0 {
 		hbSec = config.DefaultHeartbeatIntervalSec
@@ -336,11 +485,14 @@ drained:
 			case <-connCtx.Done():
 				return
 			case <-ticker.C:
-				snap := c.sessions.Status()
+				authorized := c.verifier != nil
+				if !authorized && c.sessions != nil {
+					authorized = c.sessions.Status().Authorized
+				}
 				hb := HeartbeatMessage{
 					Type:       "heartbeat",
 					HostID:     c.cfg.HostID,
-					Authorized: snap.Authorized,
+					Authorized: authorized,
 					Seq:        c.nextSeq(),
 				}
 				if err := c.sendJSON(conn, hb); err != nil {
@@ -352,6 +504,9 @@ drained:
 					return
 				}
 			case ev := <-c.updateCh:
+				if c.verifier != nil {
+					continue
+				}
 				expires := ""
 				if !ev.ExpiresAt.IsZero() {
 					expires = ev.ExpiresAt.UTC().Format(time.RFC3339)
@@ -383,7 +538,7 @@ drained:
 		_ = conn.Close()
 	}()
 
-	// 3. Inbound read loop for rpc_request
+	// 3. Inbound read loop for rpc_request and diag_request_ack
 	for {
 		raw, err := conn.ReadMessage()
 		if err != nil {
@@ -401,7 +556,8 @@ drained:
 		if err := json.Unmarshal(raw, &envelope); err != nil {
 			continue
 		}
-		if envelope.Type == "rpc_request" {
+		switch envelope.Type {
+		case "rpc_request":
 			var req RPCRequest
 			if err := json.Unmarshal(raw, &req); err != nil {
 				continue
@@ -417,6 +573,20 @@ drained:
 					Error: "rpc_concurrency_limit_exceeded",
 				})
 			}
+		case "diag_request_ack":
+			var ack DiagRequestAck
+			if err := json.Unmarshal(raw, &ack); err != nil {
+				continue
+			}
+			c.diagAckMu.Lock()
+			if c.diagAckCh != nil {
+				select {
+				case c.diagAckCh <- ack:
+				default:
+				}
+				c.diagAckCh = nil
+			}
+			c.diagAckMu.Unlock()
 		}
 	}
 }
@@ -437,19 +607,33 @@ func (c *Client) handleRPC(connCtx context.Context, conn *wsConn, req RPCRequest
 		}
 	}()
 
-	// Strict local session_id check (backward-compatible with session_token) via constant-time compare
-	sessionID := req.SessionID
-	if sessionID == "" {
-		sessionID = req.SessionToken
-	}
-	if !c.sessions.Validate(sessionID) {
-		_ = c.sendJSON(conn, RPCResponse{
-			Type:  "rpc_response",
-			ReqID: req.ReqID,
-			OK:    false,
-			Error: "session_not_authorized",
-		})
-		return
+	// Authorization check:
+	// 1) When HubEd25519PublicKey is configured, enforce Ed25519 capability token verification (managed-on-install).
+	// 2) Otherwise fall back to legacy local session_id / session_token validation for compatibility tests.
+	if c.verifier != nil {
+		if _, err := c.verifier.Verify(req.CapabilityToken, req.Method, req.Params); err != nil {
+			_ = c.sendJSON(conn, RPCResponse{
+				Type:  "rpc_response",
+				ReqID: req.ReqID,
+				OK:    false,
+				Error: err.Error(),
+			})
+			return
+		}
+	} else {
+		sessionID := req.SessionID
+		if sessionID == "" {
+			sessionID = req.SessionToken
+		}
+		if c.sessions == nil || !c.sessions.Validate(sessionID) {
+			_ = c.sendJSON(conn, RPCResponse{
+				Type:  "rpc_response",
+				ReqID: req.ReqID,
+				OK:    false,
+				Error: "session_not_authorized",
+			})
+			return
+		}
 	}
 
 	if c.handler == nil {

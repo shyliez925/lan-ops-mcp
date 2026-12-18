@@ -16,7 +16,7 @@ import (
 	"lan-ops-mcp/agent/internal/diag"
 )
 
-// PlatformOps abstracts OS-specific deterministic remediation calls without any shell interface.
+// PlatformOps abstracts OS-specific deterministic remediation calls.
 type PlatformOps interface {
 	RestartService(serviceName string) (string, error)
 	FlushDNS() (string, error)
@@ -24,15 +24,15 @@ type PlatformOps interface {
 	RemapShare(drive, uncPath string) (string, error)
 }
 
-// Executor runs strictly whitelisted deterministic remediation actions.
-// Arbitrary shell execution is explicitly forbidden and not implemented.
+// Executor runs strictly whitelisted deterministic remediation actions
+// and Hub-approved L2 shell commands (guarded by L3 absolute redlines).
 type Executor struct {
 	cfg       *config.Config
 	inspector *diag.Inspector
 	ops       PlatformOps
 }
 
-// NewExecutor creates a new deterministic runbook Executor.
+// NewExecutor creates a new runbook Executor.
 func NewExecutor(cfg *config.Config, inspector *diag.Inspector) *Executor {
 	return &Executor{
 		cfg:       cfg,
@@ -48,20 +48,21 @@ func (e *Executor) SetPlatformOps(ops PlatformOps) {
 	}
 }
 
-// CanHandle returns true if the method is one of the 4 whitelisted remediation actions.
+// CanHandle returns true if the method is a supported runbook remediation action.
 func (e *Executor) CanHandle(method string) bool {
 	switch method {
 	case "restart_service",
 		"network_repair",
 		"clear_client_cache",
-		"collect_diag_bundle":
+		"collect_diag_bundle",
+		"exec_shell":
 		return true
 	default:
 		return false
 	}
 }
 
-// Dispatch routes an RPC method to one of the 4 whitelisted remediation actions.
+// Dispatch routes an RPC method to the corresponding runbook remediation action.
 func (e *Executor) Dispatch(method string, rawParams json.RawMessage) (interface{}, error) {
 	switch method {
 	case "restart_service":
@@ -88,6 +89,12 @@ func (e *Executor) Dispatch(method string, rawParams json.RawMessage) (interface
 			return nil, err
 		}
 		return e.CollectDiagBundle(p)
+	case "exec_shell":
+		var p ExecShellParams
+		if err := unmarshalParams(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return e.ExecShell(p)
 	default:
 		return nil, fmt.Errorf("remediation action %q is not whitelisted", method)
 	}
@@ -273,12 +280,14 @@ func (e *Executor) ClearClientCache(p ClearClientCacheParams) (*ClearClientCache
 
 // CollectDiagBundleParams defines input for collect_diag_bundle.
 type CollectDiagBundleParams struct {
+	TicketID string   `json:"ticket_id,omitempty"`
 	AppIDs   []string `json:"app_ids,omitempty"`
 	LogLines int      `json:"log_lines,omitempty"`
 }
 
 // CollectDiagBundleResult defines output for collect_diag_bundle.
 type CollectDiagBundleResult struct {
+	TicketID       string                 `json:"ticket_id,omitempty"`
 	GeneratedAt    string                 `json:"generated_at"`
 	Format         string                 `json:"format"`
 	FilesIncluded  []string               `json:"files_included"`
@@ -381,6 +390,7 @@ func (e *Executor) CollectDiagBundle(p CollectDiagBundleParams) (*CollectDiagBun
 
 	rawZip := buf.Bytes()
 	return &CollectDiagBundleResult{
+		TicketID:       p.TicketID,
 		GeneratedAt:    time.Now().UTC().Format(time.RFC3339),
 		Format:         "zip",
 		FilesIncluded:  filesIncluded,

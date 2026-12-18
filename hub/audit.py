@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import secrets
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -137,6 +138,24 @@ class AuditStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_audit_host_action
                     ON audit_logs(host_id, action);
+
+                CREATE TABLE IF NOT EXISTS diag_tickets (
+                    ticket_id TEXT PRIMARY KEY,
+                    host_id TEXT NOT NULL,
+                    symptom TEXT NOT NULL,
+                    reporter TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    report_summary TEXT,
+                    screenshot_base64 TEXT,
+                    proposal_ids TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_diag_tickets_created
+                    ON diag_tickets(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_diag_tickets_host
+                    ON diag_tickets(host_id, created_at DESC);
                 """
             )
 
@@ -415,6 +434,164 @@ class AuditStore:
             if changed != 1:
                 return None
         return self.get_proposal(proposal_id)
+
+
+    # ------------------------------------------------------------------
+    # Self-Hosted Diagnostic Tickets
+    # ------------------------------------------------------------------
+    _VALID_DIAG_MODES = frozenset({"self_hosted_llm", "baseline_triage"})
+    _VALID_DIAG_STATUSES = frozenset({"QUEUED", "RUNNING", "COMPLETED", "FAILED"})
+
+    def _row_to_diag_ticket(self, row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        raw_props = d.get("proposal_ids")
+        try:
+            parsed_props = json.loads(raw_props) if raw_props else []
+            if not isinstance(parsed_props, list):
+                parsed_props = []
+        except Exception:
+            parsed_props = []
+        d["proposal_ids"] = [str(p) for p in parsed_props]
+        return d
+
+    def create_diag_ticket(
+        self,
+        *,
+        host_id: str,
+        symptom: str,
+        reporter: str,
+        mode: str = "baseline_triage",
+        status: str = "QUEUED",
+        ticket_id: Optional[str] = None,
+        report_summary: Optional[str] = None,
+        screenshot_base64: Optional[str] = None,
+        proposal_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        if mode not in self._VALID_DIAG_MODES:
+            raise ValueError(f"Unsupported diag mode: {mode}")
+        if status not in self._VALID_DIAG_STATUSES:
+            raise ValueError(f"Unsupported diag status: {status}")
+
+        tid = (ticket_id or "").strip() or f"diag-{secrets.token_hex(6)}"
+        now = utc_now_iso()
+        props_json = json.dumps(list(proposal_ids or []), ensure_ascii=False)
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                cur.execute(
+                    """
+                    INSERT INTO diag_tickets (
+                        ticket_id, host_id, symptom, reporter, mode, status,
+                        report_summary, screenshot_base64, proposal_ids,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        tid,
+                        host_id,
+                        symptom,
+                        reporter,
+                        mode,
+                        status,
+                        report_summary,
+                        screenshot_base64,
+                        props_json,
+                        now,
+                        now,
+                    ),
+                )
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+        return self.get_diag_ticket(tid)  # type: ignore[return-value]
+
+    def update_diag_ticket(
+        self,
+        ticket_id: str,
+        *,
+        status: Optional[str] = None,
+        mode: Optional[str] = None,
+        report_summary: Optional[str] = None,
+        screenshot_base64: Optional[str] = None,
+        proposal_ids: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if status is not None and status not in self._VALID_DIAG_STATUSES:
+            raise ValueError(f"Unsupported diag status: {status}")
+        if mode is not None and mode not in self._VALID_DIAG_MODES:
+            raise ValueError(f"Unsupported diag mode: {mode}")
+
+        now = utc_now_iso()
+        sets = ["updated_at = ?"]
+        args: List[Any] = [now]
+
+        if status is not None:
+            sets.append("status = ?")
+            args.append(status)
+        if mode is not None:
+            sets.append("mode = ?")
+            args.append(mode)
+        if report_summary is not None:
+            sets.append("report_summary = ?")
+            args.append(report_summary)
+        if screenshot_base64 is not None:
+            sets.append("screenshot_base64 = ?")
+            args.append(screenshot_base64)
+        if proposal_ids is not None:
+            sets.append("proposal_ids = ?")
+            args.append(json.dumps(list(proposal_ids), ensure_ascii=False))
+
+        args.append(ticket_id)
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                cur.execute(
+                    f"UPDATE diag_tickets SET {', '.join(sets)} WHERE ticket_id = ?",
+                    args,
+                )
+                changed = cur.rowcount
+                cur.execute("COMMIT")
+            except Exception:
+                cur.execute("ROLLBACK")
+                raise
+            if changed != 1:
+                return None
+        return self.get_diag_ticket(ticket_id)
+
+    def get_diag_ticket(self, ticket_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            cur = self._conn.execute(
+                "SELECT * FROM diag_tickets WHERE ticket_id = ?", (ticket_id,)
+            )
+            row = cur.fetchone()
+            return self._row_to_diag_ticket(row) if row else None
+
+    def list_diag_tickets(
+        self,
+        limit: int = 50,
+        *,
+        host_id: Optional[str] = None,
+        status: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        limit = max(1, min(int(limit), 200))
+        clauses = []
+        args: List[Any] = []
+        if host_id:
+            clauses.append("host_id = ?")
+            args.append(host_id)
+        if status:
+            clauses.append("status = ?")
+            args.append(status.upper())
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        args.append(limit)
+        with self._lock:
+            cur = self._conn.execute(
+                f"SELECT * FROM diag_tickets {where} ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                args,
+            )
+            return [self._row_to_diag_ticket(r) for r in cur.fetchall()]
 
     # ------------------------------------------------------------------
     # Tamper-evident Audit Logs (SHA-256 hash chain)

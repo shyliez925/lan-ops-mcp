@@ -41,7 +41,7 @@ class RunbookPolicy(BaseModel):
 
 
 def default_runbook_policies() -> Dict[str, RunbookPolicy]:
-    """Return the 4 strictly whitelisted runbook definitions."""
+    """Return the default whitelisted runbook definitions (IT-admin approved via Ed25519 tokens)."""
     return {
         "restart_service": RunbookPolicy(
             runbook_id="restart_service",
@@ -91,6 +91,16 @@ def default_runbook_policies() -> Dict[str, RunbookPolicy]:
                 "max_age_hours": {"min": 1, "max": 168},
             },
         ),
+        "exec_shell": RunbookPolicy(
+            runbook_id="exec_shell",
+            description="Execute an IT-admin-approved shell command on the endpoint with a one-time signed Ed25519 token.",
+            high_risk=True,
+            requires_user_approval=False,
+            allowed_params={
+                "shell": ["cmd", "powershell", "sh"],
+                "timeout_sec": {"min": 1, "max": 120},
+            },
+        ),
     }
 
 
@@ -110,6 +120,10 @@ class HubConfig(BaseModel):
     ssl_keyfile: Optional[str] = Field(default=None)
     ssl_ca_certs: Optional[str] = Field(default=None)
 
+    # Hub Ed25519 capability token signing key settings
+    ed25519_private_key_path: Optional[str] = Field(default=None)
+    ed25519_private_key_b64: Optional[str] = Field(default=None)
+
     # RBAC API keys (no hardcoded defaults)
     api_keys: Dict[str, ApiKeyEntry] = Field(default_factory=dict)
 
@@ -123,6 +137,11 @@ class HubConfig(BaseModel):
     rpc_timeout_seconds: float = Field(default=30.0, gt=0)
     demo_authorize_minutes: int = Field(default=15, ge=1, le=240)
     heartbeat_timeout_seconds: float = Field(default=120.0, gt=0)
+
+    # Self-hosted AI diagnostics LLM settings (optional; falls back to baseline_triage when unset)
+    self_hosted_llm_base_url: Optional[str] = Field(default=None)
+    self_hosted_llm_model: Optional[str] = Field(default=None)
+    self_hosted_llm_api_key: Optional[str] = Field(default=None)
 
     # Whitelist runbook policies
     runbooks: Dict[str, RunbookPolicy] = Field(default_factory=default_runbook_policies)
@@ -239,9 +258,14 @@ def load_config(config_path: Optional[str] = None) -> HubConfig:
         "OPS_HUB_SSL_CERTFILE": ("ssl_certfile", str),
         "OPS_HUB_SSL_KEYFILE": ("ssl_keyfile", str),
         "OPS_HUB_SSL_CA_CERTS": ("ssl_ca_certs", str),
+        "OPS_HUB_ED25519_PRIVATE_KEY_PATH": ("ed25519_private_key_path", str),
+        "OPS_HUB_ED25519_PRIVATE_KEY_B64": ("ed25519_private_key_b64", str),
         "OPS_HUB_DB_PATH": ("db_path", str),
         "OPS_HUB_RPC_TIMEOUT": ("rpc_timeout_seconds", float),
         "OPS_HUB_HEARTBEAT_TIMEOUT": ("heartbeat_timeout_seconds", float),
+        "OPS_HUB_LLM_BASE_URL": ("self_hosted_llm_base_url", str),
+        "OPS_HUB_LLM_MODEL": ("self_hosted_llm_model", str),
+        "OPS_HUB_LLM_API_KEY": ("self_hosted_llm_api_key", str),
     }
     for env_key, (field_name, caster) in env_map.items():
         raw = os.environ.get(env_key)

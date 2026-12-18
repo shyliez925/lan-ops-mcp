@@ -2,9 +2,10 @@
 # Lan-Ops-MCP 内网 Docker Compose 生产编排
 #
 # 启动前准备：
-#   1. 在离线/受控签发机生成分层 mTLS 证书：
+#   1. 在离线/受控签发机生成分层 mTLS 证书与 Hub Ed25519 能力签名密钥对：
 #      ./deploy/scripts/gen_mtls_certs.sh --out-dir ./deploy/certs --hub-ip 10.10.20.100 --host-id pc-erp-001
-#   2. 仅将 ./deploy/certs/hub/ 目录下的 3 个文件（ca.crt, hub.crt, hub.key）拷贝至 Hub 宿主机：
+#   2. 仅将 ./deploy/certs/hub/ 下的 Hub 必需文件（ca.crt, hub.crt, hub.key, hub_ed25519.key, hub_ed25519.pub）
+#      拷贝至 Hub 宿主机：
 #      !!! 严禁将 deploy/certs/ca/（含 ca.key）或 deploy/certs/agents/（含终端私钥）放进容器宿主机或挂载进容器 !!!
 #   3. 复制并修改生产配置（替换 api_keys、agent_tokens 与内网参数）：
 #      cp deploy/config/hub.example.yaml deploy/config/hub.yaml
@@ -38,41 +39,46 @@ services:
       OPS_HUB_SSL_CERTFILE: "/etc/lan-ops-mcp/certs/hub.crt"
       OPS_HUB_SSL_KEYFILE: "/etc/lan-ops-mcp/certs/hub.key"
       OPS_HUB_SSL_CA_CERTS: "/etc/lan-ops-mcp/certs/ca.crt"
+      OPS_HUB_ED25519_PRIVATE_KEY_PATH: "/etc/lan-ops-mcp/certs/hub_ed25519.key"
       OPS_HUB_DB_PATH: "/var/lib/lan-ops-mcp/ops_hub.db"
       OPS_HUB_RPC_TIMEOUT: "30"
       TZ: "Asia/Shanghai"
 
       # ------------------------------------------------------------------------
       # 私有大模型（vLLM / SGLang / Ollama）对接环境变量示例
-      # 说明：Hub 本身不主动访问公网，以下变量供内网 Copilot 或模型网关复用
+      # 说明：推荐使用支持多模态视觉的 Qwen2.5-VL / Qwen3-VL 直接识别 capture_screen 截图；
+      #       纯文本模型可在 ops_copilot.py 启动时传入 --no-vision 降级
       # ------------------------------------------------------------------------
-      # 方案 A：对接内网 vLLM / SGLang (OpenAI 兼容接口)
+      # 方案 A：对接内网 vLLM / SGLang (OpenAI 兼容多模态接口)
       LLM_PROVIDER: "${LLM_PROVIDER:-vllm}"
       OPENAI_BASE_URL: "${OPENAI_BASE_URL:-http://10.10.20.200:8000/v1}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-EMPTY}"
-      LLM_MODEL: "${LLM_MODEL:-Qwen2.5-32B-Instruct}"
+      LLM_MODEL: "${LLM_MODEL:-Qwen2.5-VL-32B-Instruct}"
 
       # 方案 B：对接内网 Ollama（取消注释并覆盖上方变量）
       # LLM_PROVIDER: "ollama"
       # OPENAI_BASE_URL: "http://10.10.20.201:11434/v1"
       # OPENAI_API_KEY: "ollama"
-      # LLM_MODEL: "qwen2.5:14b"
+      # LLM_MODEL: "qwen2.5vl:7b"
     volumes:
       # 持久化 SQLite 审计日志与主机注册元数据
       - ops_hub_data:/var/lib/lan-ops-mcp
       # 只读挂载生产配置文件
       - ../config/hub.yaml:/etc/lan-ops-mcp/hub.yaml:ro
       # ========================================================================
-      # 【安全红线 / 最小权限证书挂载】
-      # 仅逐文件只读挂载 ../certs/hub/ 下的 3 个 Hub 必需证书文件：
+      # 【安全红线 / 最小权限证书与签名密钥只读挂载】
+      # 仅逐文件只读挂载 ../certs/hub/ 下的 Hub 必需密钥与证书：
       #   - ca.crt（仅公钥，用于校验 Agent 客户端证书）
-      #   - hub.crt / hub.key（仅 Hub 服务端身份）
+      #   - hub.crt / hub.key（仅 Hub 服务端 mTLS 身份）
+      #   - hub_ed25519.key / hub_ed25519.pub（Hub Ed25519 能力令牌签名密钥对）
       # 严禁挂载 ../certs 根目录，严禁将 ../certs/ca/（含 ca.key）或
       # ../certs/agents/（含各终端 agent.key）放进容器宿主机或挂载进容器！
       # ========================================================================
       - ../certs/hub/ca.crt:/etc/lan-ops-mcp/certs/ca.crt:ro
       - ../certs/hub/hub.crt:/etc/lan-ops-mcp/certs/hub.crt:ro
       - ../certs/hub/hub.key:/etc/lan-ops-mcp/certs/hub.key:ro
+      - ../certs/hub/hub_ed25519.key:/etc/lan-ops-mcp/certs/hub_ed25519.key:ro
+      - ../certs/hub/hub_ed25519.pub:/etc/lan-ops-mcp/certs/hub_ed25519.pub:ro
     networks:
       - lan-ops-net
 

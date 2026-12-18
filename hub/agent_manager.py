@@ -9,7 +9,7 @@ import secrets
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -45,7 +45,7 @@ class AgentRPCError(AgentError):
 
 @dataclass
 class ConnectedAgent:
-    """In-memory state of a connected endpoint Agent."""
+    """In-memory state of a connected endpoint Agent (managed upon install & auth)."""
 
     host_id: str
     hostname: str
@@ -55,7 +55,8 @@ class ConnectedAgent:
     websocket: WebSocket
     connected_at: str = field(default_factory=utc_now_iso)
     last_heartbeat: str = field(default_factory=utc_now_iso)
-    authorized: bool = False
+    managed: bool = True
+    authorized: bool = True
     session_token: Optional[str] = None
     session_id: Optional[str] = None
     expires_at: Optional[str] = None
@@ -63,18 +64,19 @@ class ConnectedAgent:
     session_source: Optional[str] = None
 
     def is_currently_authorized(self) -> bool:
-        if not self.authorized or not self.session_id or not self.expires_at:
-            return False
-        try:
-            exp = parse_iso_datetime(self.expires_at)
-        except Exception:
-            return False
-        if exp <= datetime.now(timezone.utc):
-            self.authorized = False
-            self.session_token = None
-            self.session_id = None
-            return False
-        return True
+        """Managed hosts are authorized immediately upon authenticated registration."""
+        if self.expires_at:
+            try:
+                exp = parse_iso_datetime(self.expires_at)
+                if exp <= datetime.now(timezone.utc):
+                    self.session_token = None
+                    self.session_id = None
+                    self.expires_at = None
+                    self.session_user = None
+                    self.session_source = None
+            except Exception:
+                pass
+        return bool(self.managed and self.authorized)
 
     def to_public_dict(self) -> Dict[str, Any]:
         """Return public host status without exposing plaintext session_token."""
@@ -86,6 +88,7 @@ class ConnectedAgent:
             "os": self.os,
             "agent_version": self.agent_version,
             "online": True,
+            "managed": self.managed,
             "authorized": active,
             "session_id": self.session_id if active else None,
             "session_user": self.session_user if active else None,
@@ -138,7 +141,7 @@ def _extract_mtls_client_cn(websocket: WebSocket) -> Optional[str]:
 
 
 class AgentManager:
-    """Manages reverse WebSocket connections, session authorization, and RPC calls."""
+    """Manages reverse WebSocket connections, managed host state, and signed RPC calls."""
 
     def __init__(self, config: HubConfig, audit: AuditStore) -> None:
         self.config = config
@@ -148,6 +151,12 @@ class AgentManager:
         self._rpc_host_map: Dict[str, str] = {}
         self._send_locks: Dict[str, asyncio.Lock] = {}
         self._cleanup_task: Optional[asyncio.Task[None]] = None
+        self._diag_trigger: Optional[Callable[[str, str, str], Dict[str, Any]]] = None
+
+    def set_diag_trigger(
+        self, handler: Optional[Callable[[str, str, str], Dict[str, Any]]]
+    ) -> None:
+        self._diag_trigger = handler
 
     def get_agent(self, host_id: str) -> Optional[ConnectedAgent]:
         return self._agents.get(host_id)
@@ -226,7 +235,7 @@ class AgentManager:
         user: str = "demo-user",
         actor: str = "it_console",
     ) -> Dict[str, Any]:
-        """Grant a temporary authorization session for an online host in dev_mode."""
+        """Grant a temporary session label for an online host in dev_mode (legacy compat)."""
         agent = self._agents.get(host_id)
         if agent is None:
             raise HostOfflineError(
@@ -247,6 +256,7 @@ class AgentManager:
             source="demo_api",
         )
 
+        agent.managed = True
         agent.authorized = True
         agent.session_token = session_token
         agent.session_id = session_id
@@ -332,6 +342,10 @@ class AgentManager:
                     await self._handle_session_update(
                         websocket, msg, bound_host_id, registered_host_id
                     )
+                elif msg_type == "diag_request":
+                    await self._handle_diag_request(
+                        websocket, msg, bound_host_id, registered_host_id
+                    )
                 elif msg_type == "rpc_response":
                     self._handle_rpc_response(msg, bound_host_id)
                 else:
@@ -406,9 +420,11 @@ class AgentManager:
                 existing.dept = str(msg.get("dept") or existing.dept)
                 existing.os = str(msg.get("os") or existing.os)
                 existing.agent_version = str(msg.get("agent_version") or existing.agent_version)
+                existing.managed = True
+                existing.authorized = True
                 existing.last_heartbeat = utc_now_iso()
                 await websocket.send_json(
-                    {"type": "register_ack", "ok": True, "host_id": bound_host_id}
+                    {"type": "register_ack", "ok": True, "host_id": bound_host_id, "managed": True}
                 )
                 return bound_host_id
 
@@ -417,7 +433,7 @@ class AgentManager:
         if previous is not None and previous.websocket is not websocket:
             self._fail_pending_rpcs(bound_host_id, "Agent reconnected")
 
-        # Never auto-restore historical active sessions from DB; start unauthorized until explicit session_update
+        # Install-as-managed: authenticated Agent is immediately managed & authorized upon register
         agent = ConnectedAgent(
             host_id=bound_host_id,
             hostname=str(msg.get("hostname") or bound_host_id),
@@ -425,7 +441,8 @@ class AgentManager:
             os=str(msg.get("os") or "unknown"),
             agent_version=str(msg.get("agent_version") or "0.0.0"),
             websocket=websocket,
-            authorized=False,
+            managed=True,
+            authorized=True,
             session_token=None,
             session_id=None,
             expires_at=None,
@@ -445,9 +462,12 @@ class AgentManager:
                 "dept": agent.dept,
                 "os": agent.os,
                 "agent_version": agent.agent_version,
+                "managed": True,
             },
         )
-        await websocket.send_json({"type": "register_ack", "ok": True, "host_id": bound_host_id})
+        await websocket.send_json(
+            {"type": "register_ack", "ok": True, "host_id": bound_host_id, "managed": True}
+        )
         return bound_host_id
 
     async def _handle_heartbeat(
@@ -480,7 +500,7 @@ class AgentManager:
             )
             return
 
-        # Heartbeat ONLY refreshes last_heartbeat and online liveness; never overwrites auth state
+        # Heartbeat ONLY refreshes last_heartbeat and online liveness; never overwrites session/auth state
         agent.last_heartbeat = utc_now_iso()
         await websocket.send_json({"type": "heartbeat_ack", "ok": True, "host_id": bound_host_id})
 
@@ -601,7 +621,6 @@ class AgentManager:
                 host_id=bound_host_id,
                 session_token=str(session_token) if session_token else None,
             )
-            agent.authorized = False
             agent.session_token = None
             agent.session_id = None
             agent.expires_at = None
@@ -622,6 +641,67 @@ class AgentManager:
                     "type": "session_update_ack",
                     "ok": False,
                     "error": f"Unsupported action: {action}",
+                }
+            )
+
+
+    async def _handle_diag_request(
+        self,
+        websocket: WebSocket,
+        msg: Dict[str, Any],
+        bound_host_id: str,
+        registered_host_id: Optional[str],
+    ) -> None:
+        raw_host_id = msg.get("host_id")
+        host_id = str(raw_host_id).strip() if raw_host_id is not None else bound_host_id
+        if not hmac.compare_digest(host_id, bound_host_id):
+            await asyncio.to_thread(
+                self.audit.log_event,
+                actor=f"agent:{bound_host_id}",
+                action="agent_impersonation_blocked",
+                host_id=host_id,
+                status="DENIED",
+                details={
+                    "bound_host_id": bound_host_id,
+                    "attempted_host_id": host_id,
+                    "msg_type": "diag_request",
+                },
+            )
+            await websocket.send_json(
+                {"type": "diag_request_ack", "ok": False, "error": "host_id mismatch"}
+            )
+            return
+
+        agent = self._agents.get(bound_host_id)
+        if not registered_host_id or not agent or agent.websocket is not websocket:
+            await websocket.send_json(
+                {"type": "diag_request_ack", "ok": False, "error": "Agent not registered"}
+            )
+            return
+
+        if self._diag_trigger is None:
+            await websocket.send_json(
+                {
+                    "type": "diag_request_ack",
+                    "ok": False,
+                    "error": "Self-hosted diagnostics runner is not configured",
+                }
+            )
+            return
+
+        symptom = str(msg.get("symptom") or "").strip()
+        reporter = str(msg.get("reporter") or agent.session_user or "endpoint_user").strip()
+        ticket = self._diag_trigger(bound_host_id, symptom, reporter)
+
+        lock = self._send_locks.setdefault(bound_host_id, asyncio.Lock())
+        async with lock:
+            await websocket.send_json(
+                {
+                    "type": "diag_request_ack",
+                    "ok": True,
+                    "ticket_id": ticket["ticket_id"],
+                    "status": ticket["status"],
+                    "mode": ticket["mode"],
                 }
             )
 
@@ -646,18 +726,19 @@ class AgentManager:
         host_id: str,
         method: str,
         params: Optional[Dict[str, Any]] = None,
+        capability_token: Optional[str] = None,
         *,
         timeout: Optional[float] = None,
         require_auth: bool = True,
     ) -> Dict[str, Any]:
-        """Dispatch an RPC request to a connected endpoint Agent and await its response."""
+        """Dispatch an RPC request (with optional Ed25519 capability_token) to a connected Agent."""
         agent = self._agents.get(host_id)
         if not agent:
             raise HostOfflineError(f"Host '{host_id}' is not connected.")
 
         if require_auth and not agent.is_currently_authorized():
             raise UnauthorizedHostError(
-                f"Host '{host_id}' does not have an active user authorization session."
+                f"Host '{host_id}' is not authorized for operations."
             )
 
         req_id = str(uuid.uuid4())
@@ -666,13 +747,13 @@ class AgentManager:
         self._pending_rpcs[req_id] = fut
         self._rpc_host_map[req_id] = host_id
 
-        # Pass non-sensitive session_id instead of plaintext session_token
-        payload = {
+        payload: Dict[str, Any] = {
             "type": "rpc_request",
             "req_id": req_id,
             "method": method,
             "params": params or {},
             "session_id": agent.session_id,
+            "capability_token": capability_token,
         }
 
         lock = self._send_locks.setdefault(host_id, asyncio.Lock())

@@ -232,3 +232,128 @@ func TestLocalControlServerSecurityHeadersHostCSRFOriginAndRedaction(t *testing.
 		t.Fatal("expected session to be revoked after /api/revoke")
 	}
 }
+
+type testDiagErr string
+
+func (e testDiagErr) Error() string { return string(e) }
+
+func TestLocalControlDiagRequestEndpointAndCSRF(t *testing.T) {
+	const bindAddr = "127.0.0.1:19876"
+	mgr := NewSessionManager(15*time.Minute, nil)
+	handler := mgr.LocalControlHandlerForAddr(bindAddr)
+
+	// 1. GET / includes one-click AI diagnosis card and CSRF token with strict CSP
+	getReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	getReq.Host = bindAddr
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on GET /, got %d", getRec.Code)
+	}
+	bodyHTML := getRec.Body.String()
+	if !strings.Contains(bodyHTML, "一键 AI 诊断 / 报障") || !strings.Contains(bodyHTML, `id="btn-diag"`) || !strings.Contains(bodyHTML, `id="diag-symptom"`) {
+		t.Fatalf("expected GET / HTML to render one-click AI diagnosis card")
+	}
+	csrfToken := getRec.Header().Get("X-CSRF-Token")
+	if csrfToken == "" {
+		t.Fatal("missing X-CSRF-Token header on GET /")
+	}
+
+	var called bool
+	var gotSymptom, gotReporter string
+	mgr.SetDiagRequestHandler(func(ctx context.Context, symptom, reporter string) (string, error) {
+		called = true
+		gotSymptom = symptom
+		gotReporter = reporter
+		return "diag-10086", nil
+	})
+
+	// 2. CSRF protection: missing/invalid X-CSRF-Token must be blocked with 403
+	badCSRFReq := httptest.NewRequest(http.MethodPost, "/api/diag/request", bytes.NewBufferString(`{"symptom":"ERP 点击保存无响应"}`))
+	badCSRFReq.Host = bindAddr
+	badCSRFReq.Header.Set("Content-Type", "application/json")
+	badCSRFReq.Header.Set("Origin", "http://"+bindAddr)
+	badCSRFReq.Header.Set("X-CSRF-Token", "invalid-csrf")
+	badCSRFRec := httptest.NewRecorder()
+	handler.ServeHTTP(badCSRFRec, badCSRFReq)
+	if badCSRFRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for invalid CSRF token on /api/diag/request, got %d", badCSRFRec.Code)
+	}
+	if called {
+		t.Fatal("diag handler must not be called when CSRF validation fails")
+	}
+
+	// 3. Origin protection: cross-origin request must be blocked with 403
+	badOriginReq := httptest.NewRequest(http.MethodPost, "/api/diag/request", bytes.NewBufferString(`{"symptom":"ERP 点击保存无响应"}`))
+	badOriginReq.Host = bindAddr
+	badOriginReq.Header.Set("Content-Type", "application/json")
+	badOriginReq.Header.Set("Origin", "http://evil.attacker.lan")
+	badOriginReq.Header.Set("X-CSRF-Token", csrfToken)
+	badOriginRec := httptest.NewRecorder()
+	handler.ServeHTTP(badOriginRec, badOriginReq)
+	if badOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for forbidden Origin on /api/diag/request, got %d", badOriginRec.Code)
+	}
+
+	// 4. Content-Type protection: non-JSON must return 415
+	badCTReq := httptest.NewRequest(http.MethodPost, "/api/diag/request", bytes.NewBufferString(`{"symptom":"ERP 点击保存无响应"}`))
+	badCTReq.Host = bindAddr
+	badCTReq.Header.Set("Content-Type", "text/plain")
+	badCTReq.Header.Set("X-CSRF-Token", csrfToken)
+	badCTRec := httptest.NewRecorder()
+	handler.ServeHTTP(badCTRec, badCTReq)
+	if badCTRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for non-JSON Content-Type on /api/diag/request, got %d", badCTRec.Code)
+	}
+
+	// 5. Empty symptom must return 400
+	emptySymptomReq := httptest.NewRequest(http.MethodPost, "/api/diag/request", bytes.NewBufferString(`{"symptom":"   "}`))
+	emptySymptomReq.Host = bindAddr
+	emptySymptomReq.Header.Set("Content-Type", "application/json")
+	emptySymptomReq.Header.Set("X-CSRF-Token", csrfToken)
+	emptySymptomRec := httptest.NewRecorder()
+	handler.ServeHTTP(emptySymptomRec, emptySymptomReq)
+	if emptySymptomRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty symptom, got %d", emptySymptomRec.Code)
+	}
+
+	// 6. Valid POST /api/diag/request invokes handler and returns ticket_id
+	okReq := httptest.NewRequest(http.MethodPost, "/api/diag/request", bytes.NewBufferString(`{"symptom":"ERP 点击保存无响应","reporter":"lisi"}`))
+	okReq.Host = bindAddr
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("Origin", "http://"+bindAddr)
+	okReq.Header.Set("X-CSRF-Token", csrfToken)
+	okRec := httptest.NewRecorder()
+	handler.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid /api/diag/request, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+	if !called || gotSymptom != "ERP 点击保存无响应" || gotReporter != "lisi" {
+		t.Fatalf("unexpected callback args: called=%v symptom=%q reporter=%q", called, gotSymptom, gotReporter)
+	}
+	var okResp map[string]interface{}
+	if err := json.Unmarshal(okRec.Body.Bytes(), &okResp); err != nil {
+		t.Fatalf("unmarshal /api/diag/request response: %v", err)
+	}
+	if okResp["ok"] != true || okResp["ticket_id"] != "diag-10086" {
+		t.Fatalf("unexpected /api/diag/request response: %v", okResp)
+	}
+	if msg, _ := okResp["message"].(string); !strings.Contains(msg, "diag-10086") {
+		t.Fatalf("expected response message to include ticket_id, got %q", msg)
+	}
+
+	// 7. Handler error returns 502 Bad Gateway
+	mgr.SetDiagRequestHandler(func(ctx context.Context, symptom, reporter string) (string, error) {
+		return "", testDiagErr("hub websocket is not connected")
+	})
+	errReq := httptest.NewRequest(http.MethodPost, "/api/diag/request", bytes.NewBufferString(`{"symptom":"网络中断"}`))
+	errReq.Host = bindAddr
+	errReq.Header.Set("Content-Type", "application/json")
+	errReq.Header.Set("Origin", "http://"+bindAddr)
+	errReq.Header.Set("X-CSRF-Token", csrfToken)
+	errRec := httptest.NewRecorder()
+	handler.ServeHTTP(errRec, errReq)
+	if errRec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502 when diag handler fails, got %d: %s", errRec.Code, errRec.Body.String())
+	}
+}

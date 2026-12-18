@@ -18,7 +18,7 @@ const (
 	DefaultLocalControlAddr     = "127.0.0.1:19876"
 	DefaultHeartbeatIntervalSec = 30
 	DefaultSessionTTLMinutes    = 15
-	AgentVersion                = "1.0.0"
+	AgentVersion                = "1.1.0"
 )
 
 var (
@@ -39,6 +39,7 @@ type TLSConfig struct {
 type Config struct {
 	HubURL               string            `json:"hub_url"`
 	AgentToken           string            `json:"agent_token"`
+	HubEd25519PublicKey  string            `json:"hub_ed25519_public_key"`
 	TLS                  TLSConfig         `json:"tls"`
 	HostID               string            `json:"host_id"`
 	Dept                 string            `json:"dept"`
@@ -106,6 +107,11 @@ func (c *Config) ApplyDefaults() {
 	if c.AgentToken == "" {
 		if envTok := strings.TrimSpace(os.Getenv("OPS_AGENT_TOKEN")); envTok != "" {
 			c.AgentToken = envTok
+		}
+	}
+	if strings.TrimSpace(c.HubEd25519PublicKey) == "" {
+		if envPub := strings.TrimSpace(os.Getenv("OPS_AGENT_HUB_PUBKEY")); envPub != "" {
+			c.HubEd25519PublicKey = envPub
 		}
 	}
 	if c.HostID == "" {
@@ -302,6 +308,8 @@ func setTopLevelField(cfg *Config, key, val string, lineNum int) error {
 		cfg.HubURL = val
 	case "agent_token":
 		cfg.AgentToken = val
+	case "hub_ed25519_public_key":
+		cfg.HubEd25519PublicKey = val
 	case "host_id":
 		cfg.HostID = val
 	case "dept":

@@ -8,7 +8,7 @@ import (
 	"lan-ops-mcp/agent/internal/config"
 )
 
-// Inspector executes the 7 read-only endpoint diagnostic methods.
+// Inspector executes read-only endpoint diagnostic methods.
 type Inspector struct {
 	cfg      *config.Config
 	sessions *auth.SessionManager
@@ -22,7 +22,7 @@ func NewInspector(cfg *config.Config, sessions *auth.SessionManager) *Inspector 
 	}
 }
 
-// CanHandle returns true if the method is one of the 7 diagnostic methods.
+// CanHandle returns true if the method is a supported read-only diagnostic method.
 func (i *Inspector) CanHandle(method string) bool {
 	switch method {
 	case "get_host_health",
@@ -31,7 +31,9 @@ func (i *Inspector) CanHandle(method string) bool {
 		"tail_app_logs",
 		"query_windows_events",
 		"read_app_config",
-		"capture_error_window_ocr":
+		"capture_screen",
+		"capture_error_window_ocr",
+		"exec_readonly_shell":
 		return true
 	default:
 		return false
@@ -73,12 +75,18 @@ func (i *Inspector) Dispatch(method string, rawParams json.RawMessage) (interfac
 			return nil, err
 		}
 		return i.ReadAppConfig(p)
-	case "capture_error_window_ocr":
-		var p CaptureOCRParams
+	case "capture_screen", "capture_error_window_ocr":
+		var p CaptureScreenParams
 		if err := unmarshalParams(rawParams, &p); err != nil {
 			return nil, err
 		}
-		return i.CaptureErrorWindowOCR(p)
+		return i.CaptureScreen(p)
+	case "exec_readonly_shell":
+		var p ExecReadonlyShellParams
+		if err := unmarshalParams(rawParams, &p); err != nil {
+			return nil, err
+		}
+		return i.ExecReadonlyShell(p)
 	default:
 		return nil, fmt.Errorf("unknown diagnostic method: %s", method)
 	}

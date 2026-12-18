@@ -1,6 +1,6 @@
 # Lan-Ops-MCP：局域网私有模型 AI 运维平台
 
-Lan-Ops-MCP 是一套面向企业内网（尤其是离线/半离线工业与办公局域网）的终端 AI 辅助运维平台。它通过 **MCP (Model Context Protocol)** 将内网私有大模型（vLLM / SGLang / Ollama）与分散在各业务部门的 Windows/Linux 终端安全连接起来，把“看日志、查网络、看事件、查服务、清理缓存、重启外设服务”等高频桌面与工位排障工作标准化，同时把执行权限锁死在白名单、临时授权与人工审批之内。
+Lan-Ops-MCP 是一套面向企业内网（尤其是离线/半离线工业与办公局域网）的终端 AI 辅助运维平台。它通过 **MCP (Model Context Protocol)** 将内网私有大模型（vLLM / SGLang / Ollama，含 Qwen2.5-VL / Qwen3-VL 等多模态视觉模型）与分散在各业务部门的 Windows/Linux 终端安全连接起来，采用 **“安装即纳管（Managed）+ Ed25519 能力令牌 + L1/L2/L3 分级 Shell + 截图直传多模态模型（MCP ImageContent）”** 架构，把看现场画面、查日志、查网络、只读 Shell 排查与受控变更审批标准化，同时把写权限严格锁定在 IT 管理员人工审批与一次性签名令牌之内。
 
 ---
 
@@ -10,41 +10,47 @@ Lan-Ops-MCP 是一套面向企业内网（尤其是离线/半离线工业与办�
 lan-ops-mcp/
 ├── hub/                        # 中心网关（Python / FastAPI，必须单 worker 部署）
 │   ├── main.py                 # HTTP/WebSocket 入口、RBAC/会话认证、CSRF 防护与控制台托管
-│   ├── mcp_server.py           # JSON-RPC 2.0 MCP 协议实现（12 个标准化运维工具）
-│   ├── agent_manager.py        # 端侧 WebSocket 连接池、mTLS/Token 鉴权、心跳与 RPC 调度
-│   ├── runbook_engine.py       # 白名单自愈提案、人工审批状态机与执行分发
+│   ├── mcp_server.py           # JSON-RPC 2.0 MCP 协议实现（只读诊断、L1 Shell、多模态截图与变更提案）
+│   ├── agent_manager.py        # 端侧 WebSocket 连接池、mTLS/Token 鉴权、Ed25519 能力令牌签发与 RPC 调度
+│   ├── runbook_engine.py       # 白名单自愈与 L2 exec_shell 提案、IT 管理员审批状态机与执行分发
 │   ├── redactor.py             # 敏感凭据与个人信息强制脱敏器
 │   ├── audit.py                # SQLite WAL 防篡改哈希链审计日志库
 │   └── config.py               # Hub YAML 配置与环境变量加载器
 ├── agent/                      # 端侧代理（Go，零外部依赖单二进制编译）
 │   ├── cmd/ops-agent/          # 端侧主程序入口
-│   ├── internal/auth/          # 本机 127.0.0.1:19876 临时会话授权与吊销控制
-│   ├── internal/config/        # 白名单配置解析（YAML / JSON）
-│   ├── internal/diag/          # 只读诊断采集（健康、网络、进程、日志、事件、配置、OCR）
-│   └── internal/runbook/       # 受控白名单自愈执行器（Windows / Unix 平台实现）
-├── console/                    # 运维管理与审批控制台（纯静态 HTML/JS/CSS，由 Hub 托管）
-├── llm-client/                 # 内网私有模型 Copilot 客户端（ops_copilot.py，支持 MCP 调用）
+│   ├── internal/auth/          # Ed25519 能力令牌验签、防重放与本地状态控制
+│   ├── internal/config/        # 白名单与 Hub Ed25519 公钥配置解析（YAML / JSON）
+│   ├── internal/diag/          # 只读诊断采集（健康、网络、进程、日志、事件、配置、截图/OCR、L1 只读 Shell）
+│   └── internal/runbook/       # 受控白名单自愈与 L2 Shell 执行器（L3 高危命令硬拦截）
+├── console/                    # IT 审批运维控制台（纯静态 HTML/JS/CSS，支持 L2 Shell 高亮与截图预览）
+├── llm-client/                 # 内网私有模型多模态 Copilot 客户端（ops_copilot.py，支持 ImageContent 透传与 --no-vision）
 ├── deploy/                     # 生产交付与安全加固套件
-│   ├── scripts/gen_mtls_certs.sh      # 信任域分层 mTLS PKI 证书生成脚本（ca/ hub/ agents/）
-│   ├── config/hub.example.yaml        # Hub 生产配置模板（默认 127.0.0.1、dev_mode: false）
-│   ├── config/agent.example.yaml      # Agent 企业白名单与 wss:///agent_token 模板
+│   ├── scripts/gen_mtls_certs.sh      # 信任域分层 mTLS + Hub Ed25519 密钥对生成脚本（ca/ hub/ agents/）
+│   ├── config/hub.example.yaml        # Hub 生产配置模板（含 ed25519_private_key_path 与 exec_shell 剧本）
+│   ├── config/agent.example.yaml      # Agent 生产模板（含 hub_ed25519_public_key 与 wss:///agent_token）
 │   ├── windows/install_agent_gpo.ps1  # AD GPO 静默分发脚本（强制验签、UNC 白名单、取证日志）
 │   ├── windows/sign_binary.ps1        # 企业 CA Authenticode 代码签名脚本（零命令行密码泄露）
 │   └── docker/                        # Hub 生产 Dockerfile（依赖钉死）与 docker-compose.yml
 └── README.md
 ```
 
-### 三层解耦架构
+### 核心架构升级与三层解耦
 
-1. **决策层（Local LLM Copilot / `llm-client/`）**：运行在企业内网 GPU 服务器或运维工作站上，对接本地 vLLM / SGLang / Ollama 模型。大模型只通过 `POST /mcp`（携带 `mcp_client` 角色密钥）调用 Hub 暴露的 12 个声明式工具，永远无法直接触达终端网络或操作系统。
-2. **管控层（Ops-MCP Hub / `hub/` + `console/`）**：部署在运维管理区，统一终止端侧 `wss://` mTLS 长连接（`wss://<hub>:8443/ws/agent`）并校验 `agent_token`，负责 RBAC 与控制台会话/CSRF 鉴权、敏感信息脱敏、全量变更提案人工审批流以及 SQLite WAL 防篡改哈希链审计落库，并在根路径 `/` 提供 Web 控制台。
-3. **执行层（Ops-Agent / `agent/`）**：以经企业 CA Authenticode 签名的单一静态 Go 二进制部署在业务终端（Windows 10 LTSC / Windows 11 等），通过反向出向 `wss://` 长连接接入 Hub（终端无需开放入站端口）。所有日志读取、配置查看和服务重启均受本地白名单约束，且需终端用户在本机 `127.0.0.1:19876` 授予限时会话后才放行。
+1. **安装即纳管（Managed）**：业务终端通过 AD GPO 或运维安装包部署签名后的 `ops-agent`，经 `wss://` 双向 mTLS 与每机独立 `agent_token` 建连 Hub 后即进入 **Managed（安装即纳管）** 状态，不再依赖员工每次现场点击临时授权窗口。
+2. **Ed25519 能力令牌（Capability Token）**：Hub 持有 `hub_ed25519.key`（0600 仅存于 Hub），每台 Agent 仅内置对应公钥 `hub_ed25519.pub` / `hub_ed25519.pub.b64`：
+   - **只读能力令牌**：短生命周期签名令牌，用于放行只读诊断、L1 只读 Shell（`exec_readonly_shell`）与现场截图（`capture_screen`）；
+   - **一次性写令牌**：IT 管理员在控制台人工审批变更提案后，Hub 签发绑定目标 `host_id`、具体命令 SHA-256 哈希与一次性 `nonce` 的写令牌，端侧验签并校验命令哈希一致后方可执行，杜绝篡改与重放。
+3. **L1 / L2 / L3 分级 Shell 安全模型**：
+   - **L1（只读诊断 Shell · `exec_readonly_shell`）**：仅允许只读查询类命令，凭只读能力令牌直达，支持查看目录、文件、网络、进程与服务状态；
+   - **L2（受控变更 Shell · `propose_shell_command` / `exec_shell`）**：大模型仅可提交提案，IT 管理员在控制台高亮核对完整 `shell` + `command` 与高危提醒后一键批准下发，并返回结构化 `stdout` / `stderr` / `exit_code` 回执；
+   - **L3（高危禁区命令）**：格式化磁盘、清空系统目录、关闭安全防护、修改凭据库/植入后门等毁灭性或提权命令，在网关与端侧双重硬拦截，严禁执行。
+4. **截图直传多模态模型（MCP `ImageContent`）**：`capture_screen` 截取终端报错现场画面并以标准 MCP `ImageContent`（`{"type": "image", "mimeType": "image/jpeg", "data": "..."}`）返回；Web 控制台直接渲染可放大预览的截图卡片，`llm-client/ops_copilot.py` 自动封装为 OpenAI 兼容 `image_url` 透传给内网多模态模型（如 Qwen2.5-VL / Qwen3-VL），同时提供 `--no-vision` 开关用于纯文本模型平滑降级。
 
 ---
 
 ## 二、本地 3 分钟联调启动
 
-本地联调默认在 `dev_mode` 下运行（免去本机反复配证书的开销），验证通过后再切换至 `dev_mode: false` + mTLS 生产配置。
+本地联调默认在 `dev_mode` 下运行（免去本机反复配证书的开销），验证通过后再切换至 `dev_mode: false` + mTLS + Ed25519 生产配置。
 
 ### 1. 启动 Ops-MCP Hub（含 Web 控制台）
 
@@ -57,7 +63,7 @@ pip install fastapi==0.139.2 "uvicorn[standard]==0.35.0" pydantic==2.13.5 PyYAML
 OPS_HUB_HOST=127.0.0.1 OPS_HUB_DEV_MODE=true OPS_HUB_MTLS_ENABLED=false python3 -m hub.main
 ```
 
-浏览器打开 `http://127.0.0.1:8443/` 即可进入 **Web 运维控制台**，调用 `GET http://127.0.0.1:8443/api/health` 返回 `{"status":"ok",...}` 即表示网关就绪。
+浏览器打开 `http://127.0.0.1:8443/` 即可进入 **IT 审批运维控制台**，调用 `GET http://127.0.0.1:8443/api/health` 返回 `{"status":"ok",...}` 即表示网关就绪。
 
 ### 2. 启动端侧 Agent
 
@@ -75,9 +81,9 @@ sed -i.bak '/ca_cert:/d; /client_cert:/d; /client_key:/d' ./agent.local.yaml
 ./ops-agent -config ./agent.local.yaml
 ```
 
-启动后，终端会在 Web 控制台的主机列表中上线。可在控制台点击该主机的 **临时授权（Demo Authorize）**，或在终端本机调用 `127.0.0.1:19876` 开启 15 分钟运维授权窗口。
+启动并建连后，终端会在 Web 控制台“在线终端与纳管状态”面板自动显示为 **安装即纳管（Managed）** 状态，无需员工现场点击授权即可开展只读诊断与截图排查。
 
-### 3. 启动 Local LLM Copilot 联调
+### 3. 启动 Local LLM Copilot 联调（支持多模态与 `--no-vision` 降级）
 
 `llm-client/ops_copilot.py` 支持通过环境变量 `OPS_HUB_API_KEY` 或命令行参数 `--hub-api-key` 传递 Hub MCP 鉴权密钥（生产环境建议优先使用环境变量，避免密钥残留在 Shell 历史或进程列表中）：
 
@@ -85,19 +91,23 @@ sed -i.bak '/ca_cert:/d; /client_cert:/d; /client_key:/d' ./agent.local.yaml
 cd lan-ops-mcp/llm-client
 pip install -r requirements.txt
 
-export OPS_HUB_URL="http://127.0.0.1:8443/mcp"
+export MCP_HUB_URL="http://127.0.0.1:8443/mcp"
 export OPS_HUB_API_KEY="dev-mcp-key"
-export OPENAI_BASE_URL="http://127.0.0.1:11434/v1"   # 或指向内网 vLLM/SGLang
-export OPENAI_API_KEY="ollama"
-export LLM_MODEL="qwen2.5:14b"
+export LLM_BASE_URL="http://127.0.0.1:8000/v1"       # 指向内网 vLLM / SGLang / Ollama
+export LLM_API_KEY="EMPTY"
+export LLM_MODEL="Qwen2.5-VL-32B-Instruct"           # 推荐多模态视觉模型（Qwen2.5-VL / Qwen3-VL）
 
+# 默认开启多模态 ImageContent -> image_url 透传
 python3 ops_copilot.py
 
-# 或显式通过命令行参数指定（覆盖环境变量）
-python3 ops_copilot.py --hub-url "https://10.10.20.100:8443/mcp" --hub-api-key "$OPS_HUB_API_KEY"
+# 若对接纯文本模型，追加 --no-vision 降级省略截图数据
+python3 ops_copilot.py --no-vision --model "qwen2.5:14b"
+
+# 离线自检模式（验证多轮 ReAct 与工具转换）
+python3 ops_copilot.py --dry-run
 ```
 
-输入示例指令：`帮我检查 pc-mes-001 的健康状态和 ERP 客户端日志，如果打印服务异常请提交重启提案`。模型会自动调用只读工具排障，并在需要写操作时生成审批单推送到 Web 控制台。
+输入示例指令：`看看 pc-mes-001 当前报错画面，用只读 Shell 排查一下服务和端口，如需重启或修复请提交 Shell 变更提案`。模型会自动调用 `capture_screen` / `exec_readonly_shell` 取证，并在需要变更时调用 `propose_shell_command` 提交提案至 Web 控制台由 IT 管理员审批执行。
 
 ---
 
@@ -132,19 +142,19 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
 
 若处于测试环境无 AD CS，可传 `-CreateTestCert` 生成内部测试证书，并先通过 GPO 将导出的 `.cer` 公钥导入签名机与终端的 **受信任的根证书颁发机构** 与 **受信任的发布者**（否则严格 `Valid` 终检将拒绝通过）。
 
-### 3. 生成信任域分层的内网 mTLS PKI 证书
+### 3. 生成信任域分层的内网 mTLS PKI 证书与 Hub Ed25519 密钥对
 
-在离线/受控签发机上执行证书脚本（内置 `umask 077` 与目录 `chmod 700`，所有 `.key` 文件创建即 `0600`，消除瞬时 `0644` 窗口）：
+在离线/受控签发机上执行证书脚本（内置 `umask 077` 与目录 `chmod 700`，所有私钥创建即 `0600`，并同步生成 Hub Ed25519 能力签名密钥对）：
 
 ```bash
-# 首次运行：生成分层目录（ca/、hub/、agents/<host_id>/）
+# 首次运行：生成分层目录（ca/、hub/、agents/<host_id>/），同步生成 hub_ed25519 密钥对
 ./deploy/scripts/gen_mtls_certs.sh \
   --out-dir ./deploy/certs \
   --hub-ip 10.10.20.100 \
   --hub-dns ops-hub.corp.local \
   --host-id pc-erp-001,pc-mes-002
 
-# 后续扩容新终端：复用 ca/ 中现有 CA 仅签发新 Agent 证书
+# 后续扩容新终端：复用 ca/ 中现有 CA 签发新 Agent 证书，并自动同步 hub_ed25519 公钥
 ./deploy/scripts/gen_mtls_certs.sh \
   --out-dir ./deploy/certs \
   --agent-only \
@@ -154,29 +164,36 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 \
 生成的分层信任域目录如下：
 
 ```text
-deploy/certs/                # chmod 700
-├── ca/                      # 【仅留存离线签发机，严禁拷贝至 Hub 宿主机或文件共享】
-│   ├── ca.crt               # 0644 根 CA 公钥
-│   ├── ca.key               # 0600 根 CA 私钥（最高机密）
-│   └── ca.srl               # 签发序列号
-├── hub/                     # 【仅将此目录的 3 个文件部署至 Hub 宿主机并只读挂载进容器】
-│   ├── ca.crt               # 0644
-│   ├── hub.crt              # 0644
-│   └── hub.key              # 0600
-└── agents/                  # 【按主机独立目录分发，配合按计算机账号的 SMB/NTFS ACL】
+deploy/certs/                   # chmod 700
+├── ca/                         # 【仅留存离线签发机，严禁拷贝至 Hub 宿主机或文件共享】
+│   ├── ca.crt                  # 0644 根 CA 公钥
+│   ├── ca.key                  # 0600 根 CA 私钥（最高机密）
+│   └── ca.srl                  # 签发序列号
+├── hub/                        # 【仅将此目录文件部署至 Hub 宿主机并逐文件只读挂载进容器】
+│   ├── ca.crt                  # 0644
+│   ├── hub.crt                 # 0644
+│   ├── hub.key                 # 0600 Hub mTLS 私钥
+│   ├── hub_ed25519.key         # 0600 Hub 能力令牌签名私钥（仅放 Hub，严禁下发 Agent）
+│   ├── hub_ed25519.pub         # 0644 Ed25519 PEM 公钥
+│   └── hub_ed25519.pub.b64     # 0644 Ed25519 原始 32 字节 Base64 公钥
+└── agents/                     # 【按主机独立目录分发，配合按计算机账号的 SMB/NTFS ACL】
     ├── pc-erp-001/
-    │   ├── ca.crt           # 0644
-    │   ├── agent.crt        # 0644
-    │   └── agent.key        # 0600
+    │   ├── ca.crt              # 0644
+    │   ├── agent.crt           # 0644
+    │   ├── agent.key           # 0600
+    │   ├── hub_ed25519.pub     # 0644 用于端侧验签 Hub 能力令牌
+    │   └── hub_ed25519.pub.b64 # 0644 原始 32 字节 Base64 公钥
     └── pc-mes-002/
         ├── ca.crt
         ├── agent.crt
-        └── agent.key
+        ├── agent.key
+        ├── hub_ed25519.pub
+        └── hub_ed25519.pub.b64
 ```
 
 ### 4. AD 域组策略（GPO）静默分发与私钥隔离
 
-1. 在内网文件服务器准备受控共享目录（如 `\\fileserver.corp.local\Software\lan-ops-agent`），放入已签名的 `ops-agent.exe`、`install_agent_gpo.ps1`，以及按主机隔离的 `certs\agents\<host_id>\` 子目录（每台主机目录下仅含 `ca.crt`、`agent.crt`、`agent.key`）。
+1. 在内网文件服务器准备受控共享目录（如 `\\fileserver.corp.local\Software\lan-ops-agent`），放入已签名的 `ops-agent.exe`、`install_agent_gpo.ps1`，以及按主机隔离的 `certs\agents\<host_id>\` 子目录（每台主机目录下仅含 `ca.crt`、`agent.crt`、`agent.key`、`hub_ed25519.pub`、`hub_ed25519.pub.b64`）。
 2. **最小化 SMB / NTFS ACL 配置**：
    - 对每个 `certs\agents\<host_id>\` 子目录禁用权限继承，**仅授予**对应域计算机账号 `<DOMAIN>\<HOSTNAME>$` 读取权限（若启用 `-RemoveSourceKeyAfterInstall`，额外仅对 `agent.key` 授予删除权限）与 PKI 管理员完全控制权限；
    - 显式移除 `Domain Computers`、`Authenticated Users` 与 `Everyone` 的列目录和读取权限，并开启 SMB 3.1.1 传输加密。
@@ -184,86 +201,84 @@ deploy/certs/                # chmod 700
    ```text
    -HubUrl "wss://10.10.20.100:8443/ws/agent" -SourceShare "\\fileserver.corp.local\Software\lan-ops-agent" -AllowedShareRegex "^\\\\fileserver\.corp\.local\\Software\\lan-ops-agent(\\.*)?$" -ExpectedSignerThumbprint "0123456789ABCDEF0123456789ABCDEF01234567" -Dept "steel-informatization" -RemoveSourceKeyAfterInstall
    ```
-4. 终端开机或执行 `gpupdate /force` 后，脚本以 `NT AUTHORITY\SYSTEM` 执行以下安全流程：
-   - 校验 `-SourceShare` 匹配 UNC 白名单正则（拒绝任意路径及 `..` 遍历）；
-   - 复制 `ops-agent.exe` 至临时文件后，强制调用 `Get-AuthenticodeSignature` 验证 `Status -eq 'Valid'`、发布者指纹匹配 `-ExpectedSignerThumbprint`（及可选 `-ExpectedBinarySha256`），任一失败立即删除临时文件并退出非零状态码；
-   - 从主机隔离目录拉取证书并加固本地 `certs/`、`config/` NTFS ACL，启用 `-RemoveSourceKeyAfterInstall` 时自动清理共享源端 `agent.key`；
-   - 对写入 `agent.yaml` 的 `hub_url`、`host_id`、`dept`、`agent_token` 做严格 YAML 转义（防引号/换行注入），并将关键步骤记入 Windows EventLog（`Application / LanOpsAgentInstaller`）与 Transcript 日志便于取证。
+4. 终端开机或执行 `gpupdate /force` 后，脚本以 `NT AUTHORITY\SYSTEM` 执行校验、落盘、NTFS ACL 加固及 Windows EventLog 取证记录，并完成安装即纳管注册。
 5. **中期 PKI 演进路径**：建议中期切换至企业 **AD CS Auto-Enrollment** 或 **SCEP / EST (RFC 7030)** 自动签发机制，由终端本地在 Windows CNG / TPM 中生成不可导出的私钥并提交 CSR，彻底消除私钥经由 SMB 共享分发。
 
 ### 5. Hub 侧 Docker Compose 生产部署与单 Worker 约束
 
 ```bash
-# 1. 仅将 certs/hub/{ca.crt,hub.crt,hub.key} 放入 Hub 宿主机的 deploy/certs/hub/
+# 1. 仅将 certs/hub/{ca.crt,hub.crt,hub.key,hub_ed25519.key,hub_ed25519.pub} 放入 Hub 宿主机的 deploy/certs/hub/
 #    严禁将 certs/ca/（含 ca.key）或 certs/agents/ 放进容器宿主机！
 cp deploy/config/hub.example.yaml deploy/config/hub.yaml
 # 2. 编辑 deploy/config/hub.yaml，替换 api_keys、agent_tokens（openssl rand -hex 24/32）
-#    确认 dev_mode: false 且所有 4 类 Runbook 保持 requires_user_approval: true
+#    确认 dev_mode: false 且 ed25519_private_key_path 指向只读挂载路径
 # 3. 绑定内网管理网卡 IP 并以单 worker 启动
 OPS_HUB_BIND_IP=10.10.20.100 docker compose -f deploy/docker/docker-compose.yml up -d --build
 ```
 
 > **【强制部署约束：单 Worker 模式与 SQLite WAL 原子性】**
 > Ops-MCP Hub 必须始终以 **单进程单 Worker（`workers=1`，即默认 `python3 -m hub.main`）** 模式运行，严禁配置 Uvicorn/Gunicorn 多 worker（`--workers > 1`）：
-> 1. **SQLite WAL 审计哈希链原子性**：防篡改审计日志表在写入每条记录时需原子读取上一条 `entry_hash` 计算新哈希链；在 SQLite WAL 模式下，多进程并发写不仅会引发 `SQLITE_BUSY` 锁竞争，还可能破坏应用层进程内串行锁对哈希链连续性的保证。
-> 2. **进程内 Agent 长连接池**：端侧 Agent 的反向 WebSocket 连接句柄与会话状态保存在 Hub 进程内存中，多 worker 会导致请求落到未持有该主机 WebSocket 连接的进程上。
+> 1. **SQLite WAL 审计哈希链原子性**：防篡改审计日志表在写入每条记录时需原子读取上一条 `entry_hash` 计算新哈希链；在 SQLite WAL 模式下，多进程并发写会引发 `SQLITE_BUSY` 锁竞争并破坏进程内串行锁对哈希链连续性的保证。
+> 2. **进程内 Agent 长连接池**：端侧 Agent 的反向 WebSocket 连接句柄与纳管状态保存在 Hub 进程内存中，多 worker 会导致请求落到未持有该主机 WebSocket 连接的进程上。
 
 ---
 
-## 四、12 个 MCP 工具速查表与安全架构基线
+## 四、MCP 工具速查表与安全架构基线
 
-### 12 个 MCP 工具速查表
+### MCP 工具速查表
 
-| 分类 | 工具名 | 权限/风险 | 功能说明 |
+| 分类 | 工具名 | 权限/分级 | 功能说明 |
 | :--- | :--- | :--- | :--- |
-| 只读诊断 | `list_authorized_hosts` | 只读 | 列出当前在线且处于终端用户授权有效期内的主机列表 |
+| 只读诊断 | `list_authorized_hosts` | 只读 | 列出当前在线且已纳管（Managed）的终端主机列表 |
 | 只读诊断 | `get_host_health` | 只读 | 采集主机 CPU、内存、磁盘使用率与系统运行时长 |
 | 只读诊断 | `check_network_reachability` | 只读 | 从终端侧探测内网业务地址的 DNS 解析、TCP 端口与 HTTP 连通性 |
 | 只读诊断 | `inspect_processes_services` | 只读 | 查询目标主机指定进程与 Windows 服务运行状态 |
 | 只读诊断 | `tail_app_logs` | 只读 | 按白名单逻辑键读取 ERP/MES/OA/Oracle/串口采集日志末尾行（自动脱敏） |
 | 只读诊断 | `query_windows_events` | 只读 | 查询 Windows 应用程序/系统事件日志中的近期错误与告警 |
 | 只读诊断 | `read_app_config` | 只读 | 按白名单逻辑键读取客户端配置文件内容（自动脱敏凭据） |
-| 只读诊断 | `capture_error_window_ocr` | 只读 | 截取前台报错弹窗并在本地执行 OCR 提取文字，不回传原始截图 |
-| 受控自愈 | `propose_restart_service` | 高危提案 | 提交白名单服务重启提案（如 `Spooler`、`MESSerialCollector`），审批后执行 |
-| 受控自愈 | `propose_network_repair` | 中危提案 | 提交预定义内网修复提案（`flush_dns` / `reset_proxy` / `remap_share`），审批后执行 |
-| 受控自愈 | `propose_clear_client_cache` | 中危提案 | 提交白名单桌面客户端缓存清理提案，支持保留登录态，审批后执行 |
-| 受控自愈 | `propose_collect_diag_bundle` | 低危提案 | 提交只读脱敏诊断包打包采集提案，审批后执行 |
+| 多模态取证 | `capture_screen` | 只读（Ed25519 只读令牌） | 截取终端当前屏幕报错画面，以 MCP `ImageContent`（`image/jpeg`）直传多模态模型与控制台 |
+| 只读取证 | `capture_error_window_ocr` | 只读 | 截取前台报错弹窗并在本地执行 OCR 提取文字（纯文本模型可用） |
+| L1 只读 Shell | `exec_readonly_shell` | L1 只读（Ed25519 只读令牌） | 在目标主机执行受只读白名单保护的诊断命令（查目录/文件/进程/网络状态） |
+| L2 变更 Shell | `propose_shell_command` | L2 高危提案（需 IT 审批） | 提交 `exec_shell` 变更命令提案，IT 管理员核对完整命令批准后签发绑定命令哈希的一次性写令牌执行 |
+| 受控自愈 | `propose_restart_service` | 高危提案（需 IT 审批） | 提交白名单服务重启提案（如 `Spooler`、`MESSerialCollector`），审批后执行 |
+| 受控自愈 | `propose_network_repair` | 中危提案（需 IT 审批） | 提交预定义内网修复提案（`flush_dns` / `reset_proxy` / `remap_share`），审批后执行 |
+| 受控自愈 | `propose_clear_client_cache` | 中危提案（需 IT 审批） | 提交白名单桌面客户端缓存清理提案，支持保留登录态，审批后执行 |
+| 受控自愈 | `propose_collect_diag_bundle` | 低危提案（需 IT 审批） | 提交只读脱敏诊断包打包采集提案，审批后执行 |
 
 ### 安全架构与四道安全红线
 
-1. **零任意 Shell 与强白名单**：端侧 Agent 不暴露 `cmd.exe`、`powershell.exe` 或 `/bin/sh` 任意命令执行接口。所有日志路径、配置键、可重启服务与可清理缓存目录均必须在端侧 `agent.yaml` 与 Hub 侧 `hub.yaml` 双重显式登记，严防路径穿越；且二进制下发前强制经 Authenticode 签名与发布者指纹校验。
-2. **双向 mTLS + 主机独立 `agent_token` + 终端用户限时授权**：生产环境强制使用 `wss://` 与双向 mTLS（证书 `CN` 与 `host_id` 绑定），并叠加每台主机独立的 `agent_token` 校验；容器仅挂载 `certs/hub/` 三个文件（绝不挂载 `ca.key` 或其他终端私钥）。即便已建连，运维操作仍需终端用户在本机 `127.0.0.1:19876` 开启限时会话（默认 15 分钟，可随时吊销）。
-3. **读写分离、全量变更审批与控制台登录/CSRF 防护**：
-   - 大模型只能直接调用 8 个只读诊断工具；涉及端侧执行的 4 个自愈 Runbook（`restart_service`、`network_repair`、`clear_client_cache`、`collect_diag_bundle`）在 `hub.example.yaml` 中统一配置 `requires_user_approval: true`，必须经 `it_admin` 在 Web 控制台核对并批准后方可下发。
-   - **Web 控制台登录认证与 CSRF 防护**：生产环境关闭 `dev_mode` 后，管理员须在控制台登录页通过 RBAC API Key 完成登录，由 Hub 签发带 `HttpOnly`、`SameSite=Strict`（HTTPS 下含 `Secure`）属性的会话 Cookie，前端严禁在静态资源或 URL 中硬编码明文密钥；所有状态变更类 API（如审批/驳回提案、触发授权、登出等 `POST`/`PUT`/`DELETE` 请求）均须校验与会话绑定的 **CSRF Token** 请求头（如 `X-CSRF-Token`），阻断跨站请求伪造攻击。
-4. **全链路脱敏与防篡改审计**：所有返回给私有模型的日志、配置与 OCR 文本均经过 `hub/redactor.py` 强制脱敏（抹除密码、Token、连接串、手机号、身份证号等），所有工具调用、审批决策与执行结果均写入单 worker 托管的 SQLite WAL 哈希链审计库，支持通过 `/api/audit/verify` 随时核验完整性。
+1. **L1/L2/L3 分级 Shell 与强白名单**：只读排查仅开放 L1 `exec_readonly_shell` 与预定义诊断工具；任何写/变更命令必须走 L2 `propose_shell_command`（`exec_shell`）或白名单 Runbook 提案流；L3 高危禁区命令由网关与端侧双重硬拦截。端侧二进制下发前强制经 Authenticode 签名与发布者指纹校验。
+2. **安装即纳管 + 双向 mTLS + Ed25519 能力令牌**：生产环境强制使用 `wss://` 双向 mTLS（证书 `CN` 与 `host_id` 绑定）叠加每机独立 `agent_token`；Hub 私钥 `hub_ed25519.key` 仅存于 Hub 容器只读挂载，Agent 使用内置公钥验签只读能力令牌与绑定命令 SHA-256 哈希的一次性写令牌，防越权、防篡改、防重放。
+3. **读写分离、IT 管理员直接审批与控制台 CSRF 防护**：
+   - 大模型只能直接调用只读诊断、`capture_screen` 与 L1 `exec_readonly_shell`；所有变更提案（含 L2 `exec_shell`）必须在控制台由 `it_admin` 逐字符核对命令后人工批准，批准即签发一次性写令牌下发执行并回传 `stdout`/`stderr`/`exit_code` 回执。
+   - **Web 控制台登录认证与 CSRF 防护**：生产环境关闭 `dev_mode` 后，管理员须通过 RBAC API Key 登录，由 Hub 签发 `HttpOnly; SameSite=Strict` 会话 Cookie，所有状态变更类请求均校验内存态 `X-CSRF-Token`；控制台保持严格 CSP（`img-src 'self' data:` 允许安全渲染本地截图，无内联脚本与样式）。
+4. **全链路脱敏、提示词注入隔离与防篡改审计**：所有返回给私有模型的日志、配置与 Shell 输出均经 `hub/redactor.py` 强制脱敏并包裹在 `<UNTRUSTED_ENDPOINT_DATA>` 边界内；全量调用、审批决策与执行回执写入单 worker SQLite WAL 哈希链审计库，支持 `/api/audit/verify` 一键验真。
 
 ---
 
 ## 五、对接内网私有大模型配置示例
 
-平台通过标准 OpenAI Chat Completions + Tool Calling 协议对接内网推理引擎，无需访问任何公网 API。建议选用工具调用能力稳定的中文开源模型（如 `Qwen2.5-14B/32B-Instruct`、`DeepSeek-R1-Distill-Qwen-32B` 等）。
+平台通过标准 OpenAI Chat Completions + Tool Calling（及多模态 `image_url`）协议对接内网推理引擎，无需访问任何公网 API。建议优先选用支持多模态视觉与工具调用的中文开源模型（如 `Qwen2.5-VL-32B-Instruct`、`Qwen3-VL` 等）；若使用纯文本模型（如 `Qwen2.5-32B-Instruct`），启动 `ops_copilot.py` 时追加 `--no-vision` 即可自动降级。
 
-### 1. 对接内网 vLLM
+### 1. 对接内网 vLLM（推荐多模态 Qwen2.5-VL / Qwen3-VL）
 
-启动 vLLM 时务必开启自动工具调用解析器：
+启动 vLLM 时开启自动工具调用解析器：
 
 ```bash
-vllm serve /models/Qwen2.5-32B-Instruct \
+vllm serve /models/Qwen2.5-VL-32B-Instruct \
   --host 0.0.0.0 --port 8000 \
-  --served-model-name Qwen2.5-32B-Instruct \
+  --served-model-name Qwen2.5-VL-32B-Instruct \
   --enable-auto-tool-choice \
   --tool-call-parser hermes
 ```
 
-Copilot / Docker Compose 环境变量配置：
+Copilot 环境变量与启动示例：
 
 ```bash
-export LLM_PROVIDER="vllm"
-export OPENAI_BASE_URL="http://10.10.20.200:8000/v1"
-export OPENAI_API_KEY="EMPTY"
-export LLM_MODEL="Qwen2.5-32B-Instruct"
-export OPS_HUB_URL="https://10.10.20.100:8443/mcp"
+export LLM_BASE_URL="http://10.10.20.200:8000/v1"
+export LLM_API_KEY="EMPTY"
+export LLM_MODEL="Qwen2.5-VL-32B-Instruct"
+export MCP_HUB_URL="https://10.10.20.100:8443/mcp"
 export OPS_HUB_API_KEY="replace-with-strong-mcp-client-key-01"
 
 python3 llm-client/ops_copilot.py --hub-api-key "$OPS_HUB_API_KEY"
@@ -273,7 +288,7 @@ python3 llm-client/ops_copilot.py --hub-api-key "$OPS_HUB_API_KEY"
 
 ```bash
 python3 -m sglang.launch_server \
-  --model-path /models/Qwen2.5-32B-Instruct \
+  --model-path /models/Qwen2.5-VL-32B-Instruct \
   --host 0.0.0.0 --port 30000 \
   --tool-call-parser qwen25
 ```
@@ -281,23 +296,25 @@ python3 -m sglang.launch_server \
 对应环境变量：
 
 ```bash
-export LLM_PROVIDER="sglang"
-export OPENAI_BASE_URL="http://10.10.20.200:30000/v1"
-export OPENAI_API_KEY="EMPTY"
-export LLM_MODEL="Qwen2.5-32B-Instruct"
+export LLM_BASE_URL="http://10.10.20.200:30000/v1"
+export LLM_API_KEY="EMPTY"
+export LLM_MODEL="Qwen2.5-VL-32B-Instruct"
 ```
 
 ### 3. 对接内网 Ollama（轻量工控机 / 运维笔记本快速验证）
 
 ```bash
+# 多模态视觉模型
+ollama pull qwen2.5vl:7b
+
+# 或纯文本模型（配合 --no-vision 使用）
 ollama pull qwen2.5:14b
 ```
 
 对应环境变量：
 
 ```bash
-export LLM_PROVIDER="ollama"
-export OPENAI_BASE_URL="http://10.10.20.201:11434/v1"
-export OPENAI_API_KEY="ollama"
-export LLM_MODEL="qwen2.5:14b"
+export LLM_BASE_URL="http://10.10.20.201:11434/v1"
+export LLM_API_KEY="ollama"
+export LLM_MODEL="qwen2.5vl:7b"
 ```

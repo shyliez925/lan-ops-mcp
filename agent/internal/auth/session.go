@@ -63,18 +63,22 @@ type UpdateEvent struct {
 	User         string
 }
 
+// DiagRequestFunc submits a local employee diagnostic request to Ops-MCP Hub and returns the created ticket ID.
+type DiagRequestFunc func(ctx context.Context, symptom, reporter string) (ticketID string, err error)
+
 // SessionManager provides thread-safe temporary employee authorization management.
 type SessionManager struct {
-	mu           sync.RWMutex
-	defaultTTL   time.Duration
-	nowFunc      func() time.Time
-	authorized   bool
-	token        string
-	expiresAt    time.Time
-	user         string
-	ocrConfirmed bool
-	csrfToken    string
-	onChange     func(UpdateEvent)
+	mu            sync.RWMutex
+	defaultTTL    time.Duration
+	nowFunc       func() time.Time
+	authorized    bool
+	token         string
+	expiresAt     time.Time
+	user          string
+	ocrConfirmed  bool
+	csrfToken     string
+	onChange      func(UpdateEvent)
+	onDiagRequest DiagRequestFunc
 }
 
 // NewSessionManager creates a new SessionManager with the given default TTL.
@@ -115,6 +119,13 @@ func (m *SessionManager) SetOnChange(fn func(UpdateEvent)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onChange = fn
+}
+
+// SetDiagRequestHandler registers or replaces the callback used by POST /api/diag/request.
+func (m *SessionManager) SetDiagRequestHandler(fn DiagRequestFunc) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.onDiagRequest = fn
 }
 
 // Grant enables temporary remote ops authorization for the specified user and duration.
@@ -343,6 +354,53 @@ func (m *SessionManager) LocalControlHandlerForAddr(bindAddr string) http.Handle
 		return true
 	}
 
+	mux.HandleFunc("/api/diag/request", func(w http.ResponseWriter, r *http.Request) {
+		if !validatePostRequest(w, r) {
+			return
+		}
+		var req struct {
+			Symptom  string `json:"symptom"`
+			Reporter string `json:"reporter"`
+		}
+		if err := decodeStrictJSON(r.Body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid_json: " + err.Error()})
+			return
+		}
+		symptom := strings.TrimSpace(req.Symptom)
+		if symptom == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "symptom_required"})
+			return
+		}
+		reporter := strings.TrimSpace(req.Reporter)
+		if reporter == "" {
+			if snap := m.Status(); snap.User != "" {
+				reporter = snap.User
+			} else {
+				reporter = "local-employee"
+			}
+		}
+
+		m.mu.RLock()
+		diagFn := m.onDiagRequest
+		m.mu.RUnlock()
+		if diagFn == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "diag_request_handler_not_configured"})
+			return
+		}
+
+		ticketID, err := diagFn(r.Context(), symptom, reporter)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"ok":        true,
+			"ticket_id": ticketID,
+			"status":    "submitted",
+			"message":   fmt.Sprintf("已提交自托管 AI 诊断，工单号 %s", ticketID),
+		})
+	})
+
 	mux.HandleFunc("/api/grant", func(w http.ResponseWriter, r *http.Request) {
 		if !validatePostRequest(w, r) {
 			return
@@ -481,11 +539,22 @@ func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
-const localControlCSS = `body{font-family:sans-serif;max-width:460px;margin:40px auto;padding:16px}
-button{padding:10px 16px;margin:6px 4px;cursor:pointer}
+const localControlCSS = `body{font-family:sans-serif;max-width:520px;margin:32px auto;padding:16px;color:#111827}
+.card{border:1px solid #d1d5db;border-radius:8px;padding:16px;margin-bottom:18px;background:#fff}
+.diag-card{border:2px solid #2563eb;background:#eff6ff}
+.diag-card h2{margin-top:0;color:#1d4ed8}
+.field{margin:10px 0}
+.field label{display:block;font-size:13px;font-weight:600;margin-bottom:4px}
+.field textarea,.field input{width:100%;box-sizing:border-box;padding:8px 10px;border:1px solid #9ca3af;border-radius:6px;font-family:inherit;font-size:14px}
+button{padding:10px 16px;margin:6px 4px 6px 0;cursor:pointer;border-radius:6px;font-size:14px}
+.diag-btn{background:#2563eb;color:#fff;border:none;font-weight:600;width:100%}
+.diag-btn:disabled{opacity:0.6;cursor:not-allowed}
+.diag-result{margin-top:10px;padding:10px;border-radius:6px;background:#fff;border:1px solid #bfdbfe;font-size:14px;white-space:pre-wrap}
+.diag-result.err{border-color:#fca5a5;background:#fef2f2;color:#b91c1c}
+.diag-result.ok{border-color:#86efac;background:#f0fdf4;color:#166534}
 .grant{background:#16a34a;color:#fff;border:none}
 .revoke{background:#dc2626;color:#fff;border:none}
-pre{background:#f3f4f6;padding:12px;overflow:auto}
+pre{background:#f3f4f6;padding:12px;overflow:auto;border-radius:6px}
 `
 
 const localControlJS = `(function(){
@@ -506,6 +575,46 @@ const localControlJS = `(function(){
     });
     await refresh();
   }
+  async function submitDiag(){
+    const btn = document.getElementById('btn-diag');
+    const symptomEl = document.getElementById('diag-symptom');
+    const reporterEl = document.getElementById('diag-reporter');
+    const resEl = document.getElementById('diag-result');
+    const symptom = (symptomEl.value || '').trim();
+    const reporter = (reporterEl.value || '').trim();
+    if (!symptom) {
+      resEl.className = 'diag-result err';
+      resEl.textContent = '请先输入简短故障描述（例如：ERP 点击保存无响应）。';
+      return;
+    }
+    btn.disabled = true;
+    resEl.className = 'diag-result';
+    resEl.textContent = '正在提交自托管 AI 诊断，请稍候...';
+    try {
+      const resp = await fetch('/api/diag/request', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': csrfToken
+        },
+        body: JSON.stringify({ symptom: symptom, reporter: reporter })
+      });
+      const data = await resp.json();
+      if (resp.ok && data.ok) {
+        resEl.className = 'diag-result ok';
+        resEl.textContent = data.message || ('已提交自托管 AI 诊断，工单号 ' + (data.ticket_id || ''));
+      } else {
+        resEl.className = 'diag-result err';
+        resEl.textContent = '提交失败：' + (data.error || ('HTTP ' + resp.status));
+      }
+    } catch (e) {
+      resEl.className = 'diag-result err';
+      resEl.textContent = '请求异常：' + e.message;
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  document.getElementById('btn-diag').addEventListener('click', submitDiag);
   document.getElementById('btn-grant').addEventListener('click', function(){ act('/api/grant'); });
   document.getElementById('btn-revoke').addEventListener('click', function(){ act('/api/revoke'); });
   document.getElementById('btn-ocr').addEventListener('click', function(){ act('/api/ocr/confirm'); });
@@ -518,17 +627,33 @@ const localControlHTMLTemplate = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="csrf-token" content="{{CSRF_TOKEN}}">
-<title>Ops-Agent 本地授权控制</title>
+<title>Ops-Agent 本地控制面板</title>
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<h2>Ops-Agent 端侧临时授权</h2>
-<p>仅限本机 127.0.0.1 访问，默认单次授权 15 分钟，随时可一键紧急中止。</p>
-<div>
-  <button id="btn-grant" class="grant">开启 15 分钟运维授权</button>
-  <button id="btn-revoke" class="revoke">紧急中止授权</button>
-  <button id="btn-ocr">确认单次窗口截屏 OCR</button>
+<div class="card diag-card">
+  <h2>一键 AI 诊断 / 报障</h2>
+  <p>遇到系统异常时，输入简短现象即可一键触发内网自托管 AI 运维诊断。</p>
+  <div class="field">
+    <label for="diag-symptom">故障描述</label>
+    <textarea id="diag-symptom" rows="3" placeholder="例如：ERP 点击保存无响应"></textarea>
+  </div>
+  <div class="field">
+    <label for="diag-reporter">报障人（选填）</label>
+    <input id="diag-reporter" type="text" placeholder="默认使用当前登录员工">
+  </div>
+  <button id="btn-diag" class="diag-btn">一键 AI 诊断 / 报障</button>
+  <div id="diag-result" class="diag-result">等待提交故障描述...</div>
 </div>
-<pre id="out">加载中...</pre>
+<div class="card">
+  <h2>Ops-Agent 端侧临时授权</h2>
+  <p>仅限本机 127.0.0.1 访问，默认单次授权 15 分钟，随时可一键紧急中止。</p>
+  <div>
+    <button id="btn-grant" class="grant">开启 15 分钟运维授权</button>
+    <button id="btn-revoke" class="revoke">紧急中止授权</button>
+    <button id="btn-ocr">确认单次窗口截屏 OCR</button>
+  </div>
+  <pre id="out">加载中...</pre>
+</div>
 <script src="/app.js"></script>
 </body></html>`

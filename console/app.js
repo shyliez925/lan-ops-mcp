@@ -4,7 +4,6 @@ import {
   logoutSession,
   setUnauthorizedHandler,
   fetchHosts,
-  demoAuthorizeHost,
   fetchProposals,
   approveProposal,
   rejectProposal,
@@ -14,6 +13,14 @@ import {
   mcpListTools,
   mcpCallTool,
 } from "./api.js";
+
+const SAFE_IMAGE_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
 
 const state = {
   auth: {
@@ -36,7 +43,6 @@ const state = {
   wbHistory: [],
   autoRefresh: true,
   refreshTimer: null,
-  countdownTimer: null,
 };
 
 /* ---------- 工具函数 ---------- */
@@ -64,55 +70,13 @@ function formatTime(ts) {
   });
 }
 
-function formatDuration(seconds) {
-  const s = Math.max(0, Math.floor(seconds));
-  const mm = String(Math.floor(s / 60)).padStart(2, "0");
-  const ss = String(s % 60).padStart(2, "0");
-  return `${mm}:${ss}`;
-}
-
-function computeRemainingSeconds(host) {
-  const now = Date.now();
-  const expiresAt =
-    host.authorized_until ||
-    host.auth_expires_at ||
-    host.consent_expires_at ||
-    host.expires_at;
-
-  if (expiresAt) {
-    const ms =
-      typeof expiresAt === "number"
-        ? expiresAt < 1e12
-          ? expiresAt * 1000
-          : expiresAt
-        : Date.parse(expiresAt);
-    if (!Number.isNaN(ms)) {
-      return Math.max(0, Math.floor((ms - now) / 1000));
-    }
-  }
-
-  if (typeof host._localExpireMs === "number") {
-    return Math.max(0, Math.floor((host._localExpireMs - now) / 1000));
-  }
-
-  const rawRem =
-    host.auth_remaining_seconds ??
-    host.remaining_seconds ??
-    host.consent_ttl_seconds;
-  if (typeof rawRem === "number" && rawRem > 0) {
-    return Math.floor(rawRem);
-  }
-  return 0;
-}
-
 function normalizeHost(raw) {
   const hostId = raw.host_id || raw.id || raw.hostname || "unknown-host";
-  const rem =
-    raw.auth_remaining_seconds ??
-    raw.remaining_seconds ??
-    raw.consent_ttl_seconds;
-  const localExpireMs =
-    typeof rem === "number" && rem > 0 ? Date.now() + rem * 1000 : null;
+  const online = raw.online !== undefined ? Boolean(raw.online) : raw.status !== "offline";
+  const managed =
+    raw.managed !== undefined
+      ? Boolean(raw.managed)
+      : raw.management_mode === "managed" || online || Boolean(raw.authorized);
 
   return {
     ...raw,
@@ -120,27 +84,27 @@ function normalizeHost(raw) {
     hostname: raw.hostname || hostId,
     department: raw.department || raw.dept || "未分配部门",
     os: raw.os || raw.os_version || raw.platform || "Unknown OS",
-    online: raw.online !== undefined ? Boolean(raw.online) : raw.status !== "offline",
-    authorized:
-      Boolean(raw.authorized) ||
-      Boolean(raw.is_authorized) ||
-      raw.auth_status === "authorized" ||
-      (typeof rem === "number" && rem > 0),
-    _localExpireMs: localExpireMs,
+    online,
+    managed,
   };
 }
 
 function normalizeProposal(raw) {
   const statusRaw = String(raw.status || "pending").toLowerCase();
+  const actionId =
+    raw.action_id || raw.runbook_id || raw.playbook_id || raw.tool_name || raw.action || "--";
+  const isExecShell = actionId === "exec_shell" || actionId === "propose_shell_command";
+
   return {
     ...raw,
     id: raw.id || raw.proposal_id || "",
     host_id: raw.host_id || raw.target_host || raw.host || "--",
-    action_id: raw.action_id || raw.playbook_id || raw.tool_name || raw.action || "--",
+    action_id: actionId,
+    is_exec_shell: isExecShell,
     params: raw.params ?? raw.arguments ?? raw.parameters ?? {},
     reason: raw.reason || raw.diagnosis || raw.ai_reason || raw.description || "未提供诊断说明",
     status: statusRaw,
-    high_risk: Boolean(raw.high_risk),
+    high_risk: Boolean(raw.high_risk) || isExecShell,
     created_at: raw.created_at || raw.timestamp || raw.submitted_at,
     proposer: raw.proposer || raw.model || raw.actor || "AI Copilot",
     receipt: raw.receipt ?? raw.execution_receipt ?? raw.execution_result ?? raw.result ?? null,
@@ -254,6 +218,22 @@ function hideAuthModal() {
   input.value = "";
 }
 
+function showImagePreviewModal(src, title) {
+  const modal = document.getElementById("imagePreviewModal");
+  const img = document.getElementById("imagePreviewTarget");
+  const titleEl = document.getElementById("imagePreviewTitle");
+  img.src = src;
+  titleEl.textContent = title || "终端现场截图预览";
+  modal.classList.remove("hidden");
+}
+
+function hideImagePreviewModal() {
+  const modal = document.getElementById("imagePreviewModal");
+  const img = document.getElementById("imagePreviewTarget");
+  modal.classList.add("hidden");
+  img.removeAttribute("src");
+}
+
 function handleUnauthorized(err) {
   setAuthState(null);
   setHubConnection(false, "未认证 · 请登录");
@@ -284,12 +264,13 @@ async function checkAuthStatus() {
 
 function updateKpis() {
   const onlineHosts = state.hosts.filter((h) => h.online);
-  const authHosts = state.hosts.filter((h) => h.authorized && computeRemainingSeconds(h) > 0);
+  const managedHosts = state.hosts.filter((h) => h.managed || h.online);
   const pendingProposals = state.proposals.filter((p) => p.status === "pending");
   const totalRedactions = state.auditLogs.reduce((acc, row) => acc + (row.redaction_count || 0), 0);
 
   document.getElementById("kpiHostsOnline").textContent = String(onlineHosts.length);
-  document.getElementById("kpiHostsAuth").textContent = `已授权: ${authHosts.length} / ${state.hosts.length} 台`;
+  document.getElementById("kpiHostsAuth").textContent =
+    `已纳管 (Managed): ${managedHosts.length} / ${state.hosts.length} 台`;
 
   document.getElementById("kpiPendingProposals").textContent = String(pendingProposals.length);
   document.getElementById("kpiTotalProposals").textContent = `累计提案: ${state.proposals.length} 条`;
@@ -320,33 +301,27 @@ function renderHosts() {
     return;
   }
 
-  const isDevMode = state.auth.dev_mode === true;
-
   tbody.innerHTML = filtered
     .map((h) => {
-      const rem = computeRemainingSeconds(h);
-      const isAuthActive = h.authorized && rem > 0;
-      const expiringSoon = isAuthActive && rem <= 120;
-
       const onlineBadge = h.online
         ? `<span class="badge badge-success">● 在线</span>`
         : `<span class="badge badge-neutral">○ 离线</span>`;
 
-      const authCell = isAuthActive
-        ? `<span class="badge badge-teal">已授权</span>
-           <span class="countdown-chip ${expiringSoon ? "expiring" : ""}" data-countdown-host="${escapeHtml(h.host_id)}">${formatDuration(rem)}</span>`
-        : `<span class="badge badge-warning">未授权 / 已过期</span>`;
+      const managedCell = h.online
+        ? `<span class="badge badge-teal">✓ 安装即纳管 (Managed)</span>
+           <span class="badge badge-info">Ed25519 令牌</span>`
+        : `<span class="badge badge-neutral">已登记 · 离线</span>`;
 
-      const actionCell = isDevMode
+      const actionCell = h.online
         ? `<button
-            class="btn btn-primary btn-sm"
+            class="btn btn-secondary btn-sm"
             type="button"
-            data-action="demo-auth"
+            data-action="jump-workbench"
             data-host-id="${escapeHtml(h.host_id)}"
           >
-            模拟员工授权（测试用）
+            前往 MCP 排障
           </button>`
-        : `<span class="muted-text">由终端员工本地授权</span>`;
+        : `<span class="muted-text">等待终端重连</span>`;
 
       return `
         <tr>
@@ -357,7 +332,7 @@ function renderHosts() {
           <td>${escapeHtml(h.department)}</td>
           <td>${escapeHtml(h.os)}</td>
           <td>${onlineBadge}</td>
-          <td>${authCell}</td>
+          <td>${managedCell}</td>
           <td>${actionCell}</td>
         </tr>
       `;
@@ -376,36 +351,12 @@ function syncWorkbenchHostSelect() {
   }
   select.innerHTML = state.hosts
     .map((h) => {
-      const rem = computeRemainingSeconds(h);
-      const tag = h.authorized && rem > 0 ? "已授权" : "未授权";
+      const tag = h.online ? "已纳管" : "离线";
       return `<option value="${escapeHtml(h.host_id)}">${escapeHtml(h.host_id)} (${escapeHtml(h.department)} · ${tag})</option>`;
     })
     .join("");
   if (prev && state.hosts.some((h) => h.host_id === prev)) {
     select.value = prev;
-  }
-}
-
-function tickCountdowns() {
-  const els = document.querySelectorAll("[data-countdown-host]");
-  if (!els.length) return;
-  let needRerender = false;
-  els.forEach((el) => {
-    const hostId = el.getAttribute("data-countdown-host");
-    const host = state.hosts.find((h) => h.host_id === hostId);
-    if (!host) return;
-    const rem = computeRemainingSeconds(host);
-    if (rem <= 0) {
-      host.authorized = false;
-      needRerender = true;
-    } else {
-      el.textContent = formatDuration(rem);
-      el.classList.toggle("expiring", rem <= 120);
-    }
-  });
-  if (needRerender) {
-    renderHosts();
-    updateKpis();
   }
 }
 
@@ -429,6 +380,104 @@ function getProposalStatusMeta(status) {
   }
 }
 
+function extractShellReceiptFields(rawReceipt) {
+  let obj = rawReceipt;
+  if (typeof obj === "string") {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      return null;
+    }
+  }
+  if (!obj || typeof obj !== "object") return null;
+
+  const candidates = [obj, obj.result, obj.output, obj.data];
+  for (const c of candidates) {
+    if (
+      c &&
+      typeof c === "object" &&
+      ("stdout" in c || "stderr" in c || "exit_code" in c)
+    ) {
+      return {
+        exit_code: c.exit_code ?? c.returncode ?? null,
+        stdout: c.stdout !== undefined && c.stdout !== null ? String(c.stdout) : "",
+        stderr: c.stderr !== undefined && c.stderr !== null ? String(c.stderr) : "",
+        shell: c.shell || obj.shell || "",
+        duration_ms: c.duration_ms ?? obj.duration_ms ?? null,
+      };
+    }
+  }
+  return null;
+}
+
+function renderProposalReceipt(p) {
+  if (p.receipt !== null && p.receipt !== undefined && p.receipt !== "") {
+    const isErr = ["failed", "error", "rejected"].includes(p.status);
+    const shellFields = extractShellReceiptFields(p.receipt);
+
+    if (shellFields) {
+      const exitNum = shellFields.exit_code;
+      const exitOk = exitNum === 0 || exitNum === "0";
+      const exitBadgeCls = exitNum === null ? "badge-neutral" : exitOk ? "badge-success" : "badge-danger";
+      const exitLabel = exitNum === null ? "exit_code: --" : `exit_code: ${exitNum}`;
+      const durationBadge =
+        shellFields.duration_ms !== null
+          ? `<span class="badge badge-neutral">耗时 ${escapeHtml(shellFields.duration_ms)} ms</span>`
+          : "";
+      const shellBadge = shellFields.shell
+        ? `<span class="badge badge-info">${escapeHtml(shellFields.shell)}</span>`
+        : "";
+
+      const stdoutBlock = `
+        <div class="receipt-stream-label">stdout</div>
+        <pre class="receipt-stream-stdout">${escapeHtml(shellFields.stdout || "(空)")}</pre>
+      `;
+      const stderrBlock = shellFields.stderr
+        ? `
+          <div class="receipt-stream-label">stderr</div>
+          <pre class="receipt-stream-stderr">${escapeHtml(shellFields.stderr)}</pre>
+        `
+        : `
+          <div class="receipt-stream-label">stderr</div>
+          <pre class="receipt-stream-stdout">(空)</pre>
+        `;
+
+      return `
+        <div class="receipt-box ${isErr || (exitNum !== null && !exitOk) ? "receipt-error" : ""}">
+          <div class="info-block-label">Shell 执行回执 (stdout / stderr / exit_code)</div>
+          <div class="receipt-shell-meta">
+            <span class="badge ${exitBadgeCls}">${escapeHtml(exitLabel)}</span>
+            ${shellBadge}
+            ${durationBadge}
+          </div>
+          ${stdoutBlock}
+          ${stderrBlock}
+        </div>
+      `;
+    }
+
+    const receiptText =
+      typeof p.receipt === "string" ? p.receipt : JSON.stringify(p.receipt, null, 2);
+    return `
+      <div class="receipt-box ${isErr ? "receipt-error" : ""}">
+        <div class="info-block-label">执行回执 / 审批结果</div>
+        <pre>${escapeHtml(receiptText)}</pre>
+      </div>
+    `;
+  }
+
+  if (p.status === "rejected" && p.reject_reason) {
+    return `
+      <div class="receipt-box receipt-error">
+        <div class="info-block-label">驳回理由</div>
+        <pre>${escapeHtml(p.reject_reason)}</pre>
+      </div>
+    `;
+  }
+
+  return "";
+}
+
 function renderProposals() {
   const container = document.getElementById("proposalsList");
   const filter = state.proposalFilter;
@@ -445,7 +494,7 @@ function renderProposals() {
   });
 
   if (filtered.length === 0) {
-    container.innerHTML = `<div class="empty-state">当前筛选条件下暂无 AI 剧本提案。</div>`;
+    container.innerHTML = `<div class="empty-state">当前筛选条件下暂无 AI 变更提案。</div>`;
     return;
   }
 
@@ -455,49 +504,40 @@ function renderProposals() {
       const paramsPretty = JSON.stringify(p.params, null, 2);
       const isPending = p.status === "pending";
       const isHighRisk = p.high_risk === true;
+      const isExecShell = p.is_exec_shell === true;
 
-      let receiptHtml = "";
-      if (p.receipt !== null && p.receipt !== undefined && p.receipt !== "") {
-        const receiptText =
-          typeof p.receipt === "string" ? p.receipt : JSON.stringify(p.receipt, null, 2);
-        const isErr = ["failed", "error", "rejected"].includes(p.status);
-        receiptHtml = `
-          <div class="receipt-box ${isErr ? "receipt-error" : ""}">
-            <div class="info-block-label">执行回执 / 审批结果</div>
-            <pre>${escapeHtml(receiptText)}</pre>
+      const receiptHtml = renderProposalReceipt(p);
+
+      const highRiskBadge = isExecShell
+        ? `<span class="badge badge-danger">L2 Shell 高危变更</span>`
+        : isHighRisk
+          ? `<span class="badge badge-danger">高危提案</span>`
+          : "";
+
+      let shellHighlightHtml = "";
+      if (isExecShell) {
+        const shellName = p.params?.shell || p.params?.interpreter || "powershell";
+        const commandStr = p.params?.command || p.params?.cmd || "(未提供命令文本)";
+        const timeoutInfo = p.params?.timeout_seconds
+          ? `超时上限: ${p.params.timeout_seconds}s`
+          : "绑定命令 SHA-256 哈希一次性写令牌";
+        shellHighlightHtml = `
+          <div class="shell-risk-banner">
+            <strong>⚠️ L2 Shell 高危提醒：</strong>请逐字符复核下方完整待执行命令及目标主机。IT 管理员点击“批准并下发执行”后，Hub 将签发绑定该命令哈希的一次性 Ed25519 写令牌直接下发终端执行。
           </div>
-        `;
-      } else if (p.status === "rejected" && p.reject_reason) {
-        receiptHtml = `
-          <div class="receipt-box receipt-error">
-            <div class="info-block-label">驳回理由</div>
-            <pre>${escapeHtml(p.reject_reason)}</pre>
+          <div class="shell-command-card">
+            <div class="shell-command-header">
+              <span>待执行完整命令 · Shell: <code>${escapeHtml(shellName)}</code></span>
+              <span class="muted-text">${escapeHtml(timeoutInfo)}</span>
+            </div>
+            <pre class="shell-command-code">${escapeHtml(commandStr)}</pre>
           </div>
         `;
       }
 
-      const highRiskBadge = isHighRisk
-        ? `<span class="badge badge-danger">高危提案 · 需终端同意</span>`
-        : "";
-
-      const highRiskCheckboxHtml =
-        isPending && isHighRisk
-          ? `
-            <label class="high-risk-confirm" for="user-approved-${escapeHtml(p.id)}">
-              <input
-                type="checkbox"
-                id="user-approved-${escapeHtml(p.id)}"
-                data-user-approved-for="${escapeHtml(p.id)}"
-              />
-              <span>已核验终端用户同意 (<code>user_approved</code>)</span>
-            </label>
-          `
-          : "";
-
       const actionsHtml = isPending
         ? `
           <div class="proposal-actions-bar">
-            ${highRiskCheckboxHtml}
             <input
               type="text"
               class="input-field proposal-comment-input"
@@ -519,7 +559,7 @@ function renderProposals() {
                 data-action="approve-proposal"
                 data-proposal-id="${escapeHtml(p.id)}"
               >
-                批准执行
+                ${isExecShell ? "批准并下发执行" : "批准执行"}
               </button>
             </div>
           </div>
@@ -527,7 +567,7 @@ function renderProposals() {
         : "";
 
       return `
-        <article class="proposal-card status-${escapeHtml(p.status)}">
+        <article class="proposal-card status-${escapeHtml(p.status)} ${isExecShell ? "proposal-card-shell" : ""}">
           <div class="proposal-top">
             <div>
               <div class="proposal-title-row">
@@ -542,13 +582,15 @@ function renderProposals() {
             </div>
           </div>
 
+          ${shellHighlightHtml}
+
           <div class="proposal-body-grid">
             <div>
               <div class="info-block-label">AI 诊断原因</div>
               <div class="reason-box">${escapeHtml(p.reason)}</div>
             </div>
             <div>
-              <div class="info-block-label">白名单参数 JSON</div>
+              <div class="info-block-label">提案参数 JSON</div>
               <pre class="code-block">${escapeHtml(paramsPretty)}</pre>
             </div>
           </div>
@@ -661,6 +703,10 @@ function buildArgsTemplateFromSchema(tool, selectedHostId) {
       args[key] = selectedHostId || (state.hosts[0]?.host_id ?? "host-01");
     } else if (def.default !== undefined) {
       args[key] = def.default;
+    } else if (key === "shell") {
+      args[key] = Array.isArray(def.enum) && def.enum.length > 0 ? def.enum[0] : "powershell";
+    } else if (key === "command") {
+      args[key] = "whoami";
     } else if (def.type === "integer" || def.type === "number") {
       args[key] = 10;
     } else if (def.type === "boolean") {
@@ -710,15 +756,48 @@ function updateSelectedToolMeta() {
   argsEl.value = JSON.stringify(template, null, 2);
 }
 
-function extractMcpText(rpcResponse) {
+function extractMcpContent(rpcResponse) {
   const result = rpcResponse?.result ?? rpcResponse;
-  if (!result) return "";
+  if (!result) return { text: "", images: [] };
+
+  const textParts = [];
+  const images = [];
+
   if (Array.isArray(result.content)) {
-    return result.content
-      .map((item) => (typeof item === "string" ? item : item.text ?? JSON.stringify(item, null, 2)))
-      .join("\n");
+    for (const item of result.content) {
+      if (typeof item === "string") {
+        textParts.push(item);
+      } else if (item && typeof item === "object" && item.type === "image" && typeof item.data === "string") {
+        const rawMime = String(item.mimeType || item.mime_type || "image/jpeg").toLowerCase().trim();
+        const safeMime = SAFE_IMAGE_MIMES.has(rawMime) ? rawMime : "image/jpeg";
+        const cleanedData = item.data.replace(/\s+/g, "");
+        if (/^[A-Za-z0-9+/=]+$/.test(cleanedData) && cleanedData.length > 0) {
+          images.push({ mimeType: safeMime, data: cleanedData });
+        }
+      } else if (item && typeof item === "object" && "text" in item) {
+        textParts.push(String(item.text));
+      } else {
+        textParts.push(JSON.stringify(item, null, 2));
+      }
+    }
+    return { text: textParts.join("\n"), images };
   }
-  return typeof result === "string" ? result : JSON.stringify(result, null, 2);
+
+  const fallback = typeof result === "string" ? result : JSON.stringify(result, null, 2);
+  return { text: fallback, images: [] };
+}
+
+function formatRawRpcForDisplay(rpcExchange) {
+  return JSON.stringify(
+    rpcExchange,
+    (key, value) => {
+      if (key === "data" && typeof value === "string" && value.length > 512) {
+        return `${value.slice(0, 96)}... [base64 truncated, total ${value.length} chars]`;
+      }
+      return value;
+    },
+    2
+  );
 }
 
 function highlightRedactedText(rawText) {
@@ -728,7 +807,7 @@ function highlightRedactedText(rawText) {
 
 function renderWorkbenchOutput(toolName, rpcExchange) {
   state.lastRpcPayload = rpcExchange;
-  const text = extractMcpText(rpcExchange.response);
+  const { text, images } = extractMcpContent(rpcExchange.response);
   const hasUntrusted =
     text.includes("<UNTRUSTED_ENDPOINT_DATA>") || text.includes("[REDACTED");
 
@@ -750,27 +829,54 @@ function renderWorkbenchOutput(toolName, rpcExchange) {
     time: formatTime(Date.now()),
     toolName,
     text,
+    images,
     isError: Boolean(rpcExchange.response?.result?.isError),
   });
   if (state.wbHistory.length > 12) state.wbHistory.pop();
 
   const container = document.getElementById("wbResultContainer");
   container.innerHTML = state.wbHistory
-    .map(
-      (item) => `
-      <div class="trace-entry">
-        <div class="trace-header">
-          <span>工具: <code>${escapeHtml(item.toolName)}</code></span>
-          <span>${escapeHtml(item.time)}</span>
+    .map((item) => {
+      const imagesHtml = (item.images || [])
+        .map((img, idx) => {
+          const dataUri = `data:${img.mimeType};base64,${img.data}`;
+          return `
+            <div class="screenshot-card">
+              <div class="screenshot-card-header">
+                <span class="badge badge-info">现场截图 #${idx + 1} (${escapeHtml(img.mimeType)})</span>
+                <span class="muted-text">点击图片放大预览</span>
+              </div>
+              <img
+                class="screenshot-preview-img"
+                src="${dataUri}"
+                alt="终端现场截图 (${escapeHtml(item.toolName)})"
+                data-preview-image="true"
+                data-preview-title="${escapeHtml(item.toolName)} · ${escapeHtml(item.time)}"
+              />
+            </div>
+          `;
+        })
+        .join("");
+
+      const textHtml = item.text
+        ? `<pre class="trace-content">${highlightRedactedText(item.text)}</pre>`
+        : "";
+
+      return `
+        <div class="trace-entry">
+          <div class="trace-header">
+            <span>工具: <code>${escapeHtml(item.toolName)}</code></span>
+            <span>${escapeHtml(item.time)}</span>
+          </div>
+          ${imagesHtml}
+          ${textHtml}
         </div>
-        <pre class="trace-content">${highlightRedactedText(item.text)}</pre>
-      </div>
-    `
-    )
+      `;
+    })
     .join("");
 
   const rawEl = document.getElementById("wbRawJson");
-  rawEl.textContent = JSON.stringify(rpcExchange, null, 2);
+  rawEl.textContent = formatRawRpcForDisplay(rpcExchange);
 }
 
 async function ensureMcpToolsLoaded() {
@@ -797,8 +903,16 @@ function resolveToolByIntent(text, tools) {
       return patterns.some((p) => hay.includes(p));
     });
 
+  if (/截图|截屏|画面|屏幕|capture_screen|screenshot/.test(lower)) {
+    const t = findTool(["capture_screen", "capture_error_window"]);
+    if (t) return t;
+  }
+  if (/只读\s*shell|readonly_shell|exec_readonly_shell|执行只读命令/.test(lower)) {
+    const t = findTool(["exec_readonly_shell"]);
+    if (t) return t;
+  }
   if (/清理|clean|临时|temp|提案|propose|修复|重启|restart/.test(lower)) {
-    const t = findTool(["propose_clean", "propose_restart", "propose_"]);
+    const t = findTool(["propose_shell_command", "propose_clean", "propose_restart", "propose_"]);
     if (t) return t;
   }
   if (/进程|cpu|内存|top|process|卡顿/.test(lower)) {
@@ -806,7 +920,7 @@ function resolveToolByIntent(text, tools) {
     if (t) return t;
   }
   if (/磁盘|空间|disk|storage|df/.test(lower)) {
-    const t = findTool(["disk", "storage", "filesystem"]);
+    const t = findTool(["disk", "storage", "filesystem", "health"]);
     if (t) return t;
   }
   if (/网络|端口|dns|ping|net|port|连通/.test(lower)) {
@@ -817,7 +931,28 @@ function resolveToolByIntent(text, tools) {
     const t = findTool(["log", "event", "journal"]);
     if (t) return t;
   }
-  return findTool(["sysinfo", "system", "host_info", "info", "status"]) || tools[0] || null;
+  return findTool(["sysinfo", "health", "system", "host_info", "info", "status"]) || tools[0] || null;
+}
+
+async function runQuickDirectTool(toolName, customArgsBuilder) {
+  if (state.mcpTools.length === 0) {
+    await ensureMcpToolsLoaded();
+  }
+  const hostId = document.getElementById("wbTargetHost").value || (state.hosts[0]?.host_id ?? "host-01");
+  const matched = state.mcpTools.find((t) => t.name === toolName);
+  const baseArgs = matched ? buildArgsTemplateFromSchema(matched, hostId) : { host_id: hostId };
+  const args = customArgsBuilder ? customArgsBuilder(baseArgs, hostId) : baseArgs;
+
+  if (matched) {
+    document.getElementById("wbToolSelect").value = matched.name;
+    document.getElementById("wbToolDesc").textContent = matched.description || "无工具描述";
+  }
+  document.getElementById("wbToolArgs").value = JSON.stringify(args, null, 2);
+
+  const exchange = await mcpCallTool(toolName, args);
+  renderWorkbenchOutput(toolName, exchange);
+  showToast(`已执行快捷调试工具 ${toolName}`, "success");
+  refreshAll({ silent: true });
 }
 
 /* ---------- 数据刷新 ---------- */
@@ -893,7 +1028,6 @@ function bindEvents() {
     try {
       const loginResp = await loginWithApiKey(apiKey);
       input.value = "";
-      // 登录成功后以 /api/auth/me 为权威状态源同步 name / role / dev_mode / csrf_token
       let me = loginResp;
       try {
         me = await fetchAuthMe();
@@ -939,6 +1073,14 @@ function bindEvents() {
     showAuthModal("");
   });
 
+  // 截图大图预览模态框关闭
+  document.getElementById("btnCloseImagePreview").addEventListener("click", hideImagePreviewModal);
+  document.getElementById("imagePreviewModal").addEventListener("click", (e) => {
+    if (e.target.id === "imagePreviewModal") {
+      hideImagePreviewModal();
+    }
+  });
+
   // 标签切换
   document.querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -967,32 +1109,20 @@ function bindEvents() {
     renderProposals();
   });
 
-  // 提案批准与驳回（事件委托）
+  // 提案批准与驳回（IT 管理员直接审批下发，不再强制勾选员工现场确认）
   document.getElementById("proposalsList").addEventListener("click", async (e) => {
     const btn = e.target.closest("button[data-action]");
     if (!btn) return;
     const action = btn.dataset.action;
     const id = btn.dataset.proposalId;
-    const proposal = state.proposals.find((p) => p.id === id);
     const commentInput = document.getElementById(`comment-${id}`);
     const note = commentInput ? commentInput.value.trim() : "";
-
-    let userApproved = false;
-    if (action === "approve-proposal" && proposal?.high_risk === true) {
-      const checkbox = document.getElementById(`user-approved-${id}`);
-      if (!checkbox || !checkbox.checked) {
-        showToast("高危提案须先勾选“已核验终端用户同意 (user_approved)”后再批准执行", "error");
-        if (checkbox) checkbox.focus();
-        return;
-      }
-      userApproved = true;
-    }
 
     btn.disabled = true;
     try {
       if (action === "approve-proposal") {
-        await approveProposal(id, note, userApproved);
-        showToast(`提案 ${id} 已批准并下发执行`, "success");
+        await approveProposal(id, note, true);
+        showToast(`提案 ${id} 已由 IT 管理员批准并直接下发执行`, "success");
       } else if (action === "reject-proposal") {
         await rejectProposal(id, note);
         showToast(`提案 ${id} 已驳回`, "info");
@@ -1004,30 +1134,22 @@ function bindEvents() {
     }
   });
 
-  // 主机搜索 & 模拟员工授权（仅 dev_mode 允许）
+  // 主机搜索 & 快捷跳转排障工作台
   document.getElementById("hostSearchInput").addEventListener("input", (e) => {
     state.hostQuery = e.target.value;
     renderHosts();
   });
 
-  document.getElementById("hostsTableBody").addEventListener("click", async (e) => {
-    const btn = e.target.closest("button[data-action='demo-auth']");
+  document.getElementById("hostsTableBody").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-action='jump-workbench']");
     if (!btn) return;
-    if (state.auth.dev_mode !== true) {
-      showToast("生产模式已禁用模拟员工授权", "error");
-      return;
-    }
     const hostId = btn.dataset.hostId;
-    btn.disabled = true;
-    try {
-      await demoAuthorizeHost(hostId, 15);
-      showToast(`已为主机 ${hostId} 开启 15 分钟员工临时授权`, "success");
-      await refreshAll({ silent: true });
-    } catch (err) {
-      showToast(`模拟授权失败: ${err.message}`, "error");
-    } finally {
-      btn.disabled = false;
+    const select = document.getElementById("wbTargetHost");
+    if (hostId && select) {
+      select.value = hostId;
+      updateSelectedToolMeta();
     }
+    switchTab("workbench");
   });
 
   // 审计搜索、筛选、复制哈希、哈希链校验
@@ -1067,7 +1189,13 @@ function bindEvents() {
     }
   });
 
-  // AI 排障工作台
+  // AI 排障工作台：截图点击放大预览（事件委托）
+  document.getElementById("wbResultContainer").addEventListener("click", (e) => {
+    const img = e.target.closest("img[data-preview-image='true']");
+    if (!img) return;
+    showImagePreviewModal(img.src, img.dataset.previewTitle || "终端现场截图预览");
+  });
+
   document.getElementById("btnLoadMcpTools").addEventListener("click", async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
@@ -1149,8 +1277,44 @@ function bindEvents() {
   });
 
   document.querySelectorAll(".chip-btn[data-quick]").forEach((chip) => {
-    chip.addEventListener("click", () => {
-      const hostId = document.getElementById("wbTargetHost").value || "目标主机";
+    chip.addEventListener("click", async () => {
+      const quickType = chip.dataset.quick;
+      const hostId = document.getElementById("wbTargetHost").value || (state.hosts[0]?.host_id ?? "host-01");
+
+      if (quickType === "capture_screen") {
+        chip.disabled = true;
+        try {
+          document.getElementById("wbPromptInput").value = `截取 ${hostId} 当前桌面报错画面 (capture_screen)`;
+          await runQuickDirectTool("capture_screen", (base, targetHost) => ({
+            ...base,
+            host_id: targetHost,
+          }));
+        } catch (err) {
+          showToast(`capture_screen 调用失败: ${err.message}`, "error");
+        } finally {
+          chip.disabled = false;
+        }
+        return;
+      }
+
+      if (quickType === "readonly_shell") {
+        chip.disabled = true;
+        try {
+          document.getElementById("wbPromptInput").value = `在 ${hostId} 执行 L1 只读 Shell 诊断 (exec_readonly_shell)`;
+          await runQuickDirectTool("exec_readonly_shell", (base, targetHost) => ({
+            ...base,
+            host_id: targetHost,
+            shell: base.shell || "powershell",
+            command: base.command || "whoami && hostname",
+          }));
+        } catch (err) {
+          showToast(`exec_readonly_shell 调用失败: ${err.message}`, "error");
+        } finally {
+          chip.disabled = false;
+        }
+        return;
+      }
+
       const map = {
         sysinfo: `查看 ${hostId} 的系统概览与硬件状态`,
         processes: `排查 ${hostId} 当前 CPU 和内存占用最高的进程`,
@@ -1158,7 +1322,7 @@ function bindEvents() {
         network: `诊断 ${hostId} 的网络连通性与监听端口`,
         logs: `采集 ${hostId} 最近的系统错误日志`,
       };
-      document.getElementById("wbPromptInput").value = map[chip.dataset.quick] || "";
+      document.getElementById("wbPromptInput").value = map[quickType] || "";
       document.getElementById("btnRunNlDiag").click();
     });
   });
@@ -1194,8 +1358,7 @@ async function bootstrap() {
     await refreshAll({ silent: true });
   }
 
-  // 启动 1 秒倒计时与 5 秒轮询
-  state.countdownTimer = setInterval(tickCountdowns, 1000);
+  // 启动 5 秒自动轮询
   state.refreshTimer = setInterval(() => {
     if (state.autoRefresh && state.auth.authenticated) {
       refreshAll({ silent: true });
